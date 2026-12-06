@@ -1,0 +1,4 @@
+include LICENSE README.md SECURITY_AUDIT_REPORT.md
+recursive-include tests/vectors *.json *.txt
+recursive-include formal *.spthy *.md
+recursive-include benchmarks *.py *.json

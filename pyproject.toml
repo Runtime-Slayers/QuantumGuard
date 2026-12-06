@@ -7,7 +7,7 @@ name = "quantumguard-cnsa2"
 version = "0.2.0"
 description = "CNSA 2.0 Hybrid PQC (SecP384r1MLKEM1024 + ML-DSA-87) + ETSI GS QKD 014 Transport, Downgrade Firewall & Automated CBOM CI Gate"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "MIT"
 authors = [
     { name = "Runtime-Slayers Research Group" },
@@ -31,7 +31,6 @@ classifiers = [
     "Intended Audience :: Science/Research",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
@@ -74,6 +73,7 @@ Homepage = "https://github.com/Runtime-Slayers/QuantumGuard"
 Repository = "https://github.com/Runtime-Slayers/QuantumGuard"
 Documentation = "https://github.com/Runtime-Slayers/QuantumGuard#readme"
 Issues = "https://github.com/Runtime-Slayers/QuantumGuard/issues"
+Changelog = "https://github.com/Runtime-Slayers/QuantumGuard/releases"
 Security = "https://github.com/Runtime-Slayers/QuantumGuard/blob/main/SECURITY_AUDIT_REPORT.md"
 
 [project.scripts]

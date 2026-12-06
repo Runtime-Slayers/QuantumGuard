@@ -1,14 +1,15 @@
 # QuantumGuard (`quantumguard-cnsa2` v0.2.0)
 
+[![PyPI version](https://img.shields.io/pypi/v/quantumguard-cnsa2.svg)](https://pypi.org/project/quantumguard-cnsa2/)
 [![CI & Tamarin Verification](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/ci.yml/badge.svg)](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/ci.yml)
 [![CNSA 2.0 CBOM Gate](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/quantumguard-cbom.yml/badge.svg)](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/quantumguard-cbom.yml)
-![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
+![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 ![Standards: CNSA 2.0 / FIPS 203 & 204](https://img.shields.io/badge/standards-CNSA%202.0%20%7C%20FIPS%20203%20%7C%20FIPS%20204-0ea5e9)
 
 **CNSA 2.0 Hybrid Post-Quantum Transport (`SecP384r1MLKEM1024` + `ML-DSA-87`) + ETSI GS QKD 014 Key Engine, Active Downgrade Firewall, Side-Channel & Tamarin Formal Verification Suite**
 
-![QuantumGuard v0.2.0 Architecture](assets/quantumguard-architecture.svg)
+![QuantumGuard v0.2.0 Architecture](https://raw.githubusercontent.com/Runtime-Slayers/QuantumGuard/main/assets/quantumguard-architecture.svg)
 
 `quantumguard-cnsa2` (imported in Python as `quantumguard`, CLI entrypoint `quantumguard`) is an open-source, `pip`-installable cryptographic transport and verification toolkit backed by OpenSSL 4.0 / `cryptography>=50.0.0`. It combines wire-level CNSA 2.0 hybrid post-quantum key exchange, pluggable ETSI GS QKD 014 key delivery (live REST HTTP KME or pooled finite-key LEO Decoy-BB84 simulation), an active downgrade & asymmetric-abort firewall (`NSA PP-26-4956`), CycloneDX v1.6 Cryptographic Bill of Materials (CBOM) CI gating (**NSA CNSA 2.0**, **US EO 14412**, **India CERT-In / DST CII**), and three non-AI ground-truth assurance pillars (**Project Wycheproof + NIST ACVP FIPS 203/204 KATs**, **India `TEC 91011:2026` / `dudect` Welch's t-test timing detector**, and a **Tamarin Prover** symbolic handshake model).
 
@@ -81,11 +82,14 @@ flowchart LR
 
 ## Installation
 
-Requires **Python 3.10+** (`Python 3.13.3` verified). Note that because `quantumguard` is already occupied on PyPI, the distribution package is named **`quantumguard-cnsa2`**, while Python imports (`import quantumguard`) and the CLI (`quantumguard`) stay unchanged:
+Requires **Python 3.11+** (`Python 3.13.3` Windows and `3.13.18` Ubuntu verified). Note that because `quantumguard` is already occupied on PyPI, the distribution package is named **`quantumguard-cnsa2`**, while Python imports (`import quantumguard`) and the CLI (`quantumguard`) stay unchanged:
 
 ```bash
-# Install from PyPI (once released via Trusted Publishing):
+# Install core package from PyPI:
 pip install quantumguard-cnsa2
+
+# Or include QEC / Sat-QKD simulator extras (stim, pymatching, ldpc, numpy, scipy):
+pip install "quantumguard-cnsa2[bench]"
 
 # Or install from GitHub source with development & QEC benchmark extras:
 git clone https://github.com/Runtime-Slayers/QuantumGuard.git
@@ -188,9 +192,9 @@ All metrics below were measured locally on Windows 11 (`AMD64`, `Python 3.13.3`,
 | CBOM Audit (`quantumguard audit .`) | **`20` files: `43` compliant assets, `0` violations (exit `0`)**; RSA-2048 fixture: exit `1` |
 | Wycheproof & NIST ACVP KATs (`test_wycheproof_and_kat.py`) | **`316` AES-GCM + `1,047` P-384 ECDH + `83` HKDF-SHA-384 + `25`/`10` FIPS 203 + `25`/`30` FIPS 204 vectors (`100% PASS`)** |
 | Timing Side-Channel (`quantumguard sidechannel-check --json`) | `TEC 91011:2026` / `dudect` (`2,500` samples/class, 5%-95% crop): `wegman_carter_mac_verify` `\|t\|=1.8944`, `firewall_qkd_key_id_compare` `\|t\|=0.0` (`raw=0.1178`), `mlkem1024_decapsulation` `\|t\|=0.3854` -> **`COMPLIANT` (`PASS`)** |
-| Formal Tamarin Model (`formal/quantumguard_handshake.spthy`) | 3-msg + `SERVER_COMMIT_ACK` model + `4` security lemmas wired into `ubuntu-latest` CI (see execution note below) |
+| Formal Tamarin Model (`formal/quantumguard_handshake.spthy`) | **`Tamarin 1.12.0` (`Maude 3.5.1`) PASS (`22.02s`, Ubuntu 24.04 CI):** `executable` (`18 steps`), `session_key_secrecy` (`10 steps`), `mutual_authentication` (`71 steps`), `commit_barrier_consistency` (`10 steps`) — [CI Run](https://github.com/Runtime-Slayers/QuantumGuard/actions/runs/47609459438) |
 | Static & Dependency Security (`bandit`, `ruff`, `semgrep`, `pip-audit`) | `bandit`: `0` issues (`3,798` LOC, `0 #nosec`); `ruff`: `0` issues; `semgrep`: `0` findings (`156` rules / `21` targets); `pip-audit`: `0` CVEs across `40` `quantumguard` closure packages (`385` unrelated global env CVEs) |
-| Full Test & Fuzz Suite (`pytest -v`, `Hypothesis` + `Schemathesis`) | **`42 passed in 122.80 s`** (`0` failed, `0` skipped; `2` upstream `uvicorn` `websockets.legacy` deprecation warnings) |
+| Full Test & Fuzz Suite (`pytest -v`, `Hypothesis` + `Schemathesis`) | **`42 passed in 80.25s`** on Ubuntu 24.04 CI (`115.17s` local Windows; `0` failed, `0` skipped) |
 | Packaging (`python -m build` / `pip wheel`) | `dist/quantumguard_cnsa2-0.2.0-py3-none-any.whl` & `.tar.gz` (`quantumguard-cnsa2` on PyPI) |
 
 ---
@@ -313,8 +317,7 @@ asymmetric_abort_truncation: 166/166 blocked (0 bypassed)
 Summary: 1000/1000 blocked in 8.55s | Bypasses: 0
 
 # python -m pytest -v
-42 passed, 2 warnings in 122.80s (0:02:02)
-# (Warnings: upstream uvicorn websockets.legacy DeprecationWarning)
+42 passed in 80.25s (Ubuntu 24.04 CI) | 42 passed in 115.17s (Windows 11)
 
 # python -m bandit -r quantumguard -v
 No issues identified. Code scanned: 3798 lines across 10 files (0 #nosec)
@@ -339,11 +342,10 @@ dist/quantumguard_cnsa2-0.2.0-py3-none-any.whl & dist/quantumguard_cnsa2-0.2.0.t
   - `session_key_secrecy` — Adversary cannot derive `k_c2s` or `k_s2c` even when `Reveal_Classical_ECDH_Client` / `Reveal_Classical_ECDH_Server` compromises classical P-384 ephemeral scalars (assuming honest `ML-DSA-87` identities and uncompromised QKD / `ML-KEM-1024`).
   - `mutual_authentication` — Injective agreement between Client and Server on `(transcript, qkd_key_id, k_c2s, k_s2c)` backed by single-use linear `QKD_Client_Token` / `QKD_Server_Token` facts.
   - `commit_barrier_consistency` — Client linear state transition prohibits `Client_Transmit_AppData` before `Client_Recv_CommitAck` verifies `SERVER_COMMIT_ACK`.
-- **Environment Execution Transparency:**
-  - Native `tamarin-prover` is unavailable on Windows and local `com.docker.service` is stopped; therefore `formal/quantumguard_handshake.spthy` was structurally validated via `test_formal_tamarin_model_and_ci_wiring` locally and wired to run `tamarin-prover 1.12.0 --prove` automatically on `ubuntu-latest` in `.github/workflows/ci.yml`.
-  - Docker Hub lookup showed `tamarinprover/tamarin-prover` returns HTTP `404`, whereas `infsec/tamarin-prover:latest` returns HTTP `200` and official release `tamarin-prover-1.12.0-linux64-ubuntu.tar.gz` installs cleanly on Ubuntu 24.04.
-  - Attempting temporary private Hugging Face Docker Space verification (`BRR1154/quantumguard-tamarin-check`) returned `HTTP 402 Payment Required` (`cpu-basic` Docker Spaces require HF Pro; `hf_whoami` confirms `Pro: No`). No HF Space was left active.
-  - Attempting `nvidia-nim` `nim_guard_check` returned `HTTP 410 Gone` (`deepseek-ai/deepseek-v4.1-flash` reached EOL); all reported metrics above were verified directly from deterministic local tool executions and bundled artifacts.
+- **CI & Local Environment Execution:**
+  - Verified live in GitHub Actions Ubuntu 24.04 CI ([Run 47609459438](https://github.com/Runtime-Slayers/QuantumGuard/actions/runs/47609459438)) with `Tamarin version 1.12.0` + `Maude version 3.5.1` (`processing time: 22.02s`): `executable (exists-trace): verified (18 steps)`, `session_key_secrecy (all-traces): verified (10 steps)`, `mutual_authentication (all-traces): verified (71 steps)`, `commit_barrier_consistency (all-traces): verified (10 steps)`.
+  - On the local Windows host (which lacks a native `tamarin-prover` binary and has `com.docker.service` stopped), `formal/quantumguard_handshake.spthy` and its CI wiring are additionally checked via `test_formal_tamarin_model_and_ci_wiring`.
+  - Docker Hub image note: `infsec/tamarin-prover:latest` resolves (`HTTP 200`), and official release `tamarin-prover-1.12.0-linux64-ubuntu.tar.gz` installs cleanly on Ubuntu 24.04. Temporary Hugging Face Docker Space attempt returned `HTTP 402` (`Pro: No`; no Space active), and `nvidia-nim` `nim_guard_check` returned `HTTP 410 Gone` (`deepseek-ai/deepseek-v4.1-flash` EOL).
 
 ### LEO Decoy-BB84 Link Budget (`500 km`, `625 MHz`) & Erasure QEC Crossover (`benchmarks/satqkd_erasure_bench.py`)
 
