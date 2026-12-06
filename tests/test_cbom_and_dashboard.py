@@ -91,56 +91,55 @@ def test_cbom_hybrid_ecdh_p384_without_mlkem_fails(tmp_path: Path) -> None:
 
 
 def test_fastapi_dashboard_endpoints() -> None:
-    client = TestClient(app)
+    with TestClient(app) as client:
+        home = client.get("/")
+        assert home.status_code == 200
+        assert "QuantumGuard CNSA 2.0" in home.text
 
-    home = client.get("/")
-    assert home.status_code == 200
-    assert "QuantumGuard CNSA 2.0" in home.text
+        fips = client.get("/api/fips-selftest")
+        assert fips.status_code == 200
+        fj = fips.json()
+        assert fj["mlkem1024_ek_bytes"] == 1568
+        assert fj["mldsa87_sig_bytes"] == 4627
+        assert fj["hybrid_share_bytes"] == 1665
+        assert fj["roundtrip_ok"] is True
 
-    fips = client.get("/api/fips-selftest")
-    assert fips.status_code == 200
-    fj = fips.json()
-    assert fj["mlkem1024_ek_bytes"] == 1568
-    assert fj["mldsa87_sig_bytes"] == 4627
-    assert fj["hybrid_share_bytes"] == 1665
-    assert fj["roundtrip_ok"] is True
+        hs = client.post(
+            "/api/handshake",
+            json={"payload": "TestConsoleFrame", "altitude_km": 500.0, "elevation_deg": 40.0},
+        )
+        assert hs.status_code == 200
+        hsj = hs.json()
+        assert hsj["echo_verified"] is True
+        assert hsj["ratchet_epoch_verified"] is True
+        assert hsj["telemetry"]["commit_ack_verified"] is True
 
-    hs = client.post(
-        "/api/handshake",
-        json={"payload": "TestConsoleFrame", "altitude_km": 500.0, "elevation_deg": 40.0},
-    )
-    assert hs.status_code == 200
-    hsj = hs.json()
-    assert hsj["echo_verified"] is True
-    assert hsj["ratchet_epoch_verified"] is True
-    assert hsj["telemetry"]["commit_ack_verified"] is True
+        atk = client.post("/api/attack-test", json={"n_attacks": 60, "seed": 7})
+        assert atk.status_code == 200
+        ak = atk.json()
+        assert ak["total_attacks"] == 60
+        assert ak["blocked_attacks"] == 60
+        assert ak["bypassed_attacks"] == 0
 
-    atk = client.post("/api/attack-test", json={"n_attacks": 60, "seed": 7})
-    assert atk.status_code == 200
-    ak = atk.json()
-    assert ak["total_attacks"] == 60
-    assert ak["blocked_attacks"] == 60
-    assert ak["bypassed_attacks"] == 0
+        bad_audit = client.post(
+            "/api/audit-snippet",
+            json={
+                "filename": "vuln.py",
+                "code": "from cryptography.hazmat.primitives.asymmetric import rsa\nrsa.generate_private_key(65537, 2048)\n",
+            },
+        )
+        assert bad_audit.status_code == 200
+        assert bad_audit.json()["quantumguard_policy_verdict"]["status"] == "FAIL"
 
-    bad_audit = client.post(
-        "/api/audit-snippet",
-        json={
-            "filename": "vuln.py",
-            "code": "from cryptography.hazmat.primitives.asymmetric import rsa\nrsa.generate_private_key(65537, 2048)\n",
-        },
-    )
-    assert bad_audit.status_code == 200
-    assert bad_audit.json()["quantumguard_policy_verdict"]["status"] == "FAIL"
-
-    good_audit = client.post(
-        "/api/audit-snippet",
-        json={
-            "filename": "clean.py",
-            "code": "from cryptography.hazmat.primitives.asymmetric import mlkem\nmlkem.MLKEM1024PrivateKey.generate()\n",
-        },
-    )
-    assert good_audit.status_code == 200
-    assert good_audit.json()["quantumguard_policy_verdict"]["status"] == "PASS"
+        good_audit = client.post(
+            "/api/audit-snippet",
+            json={
+                "filename": "clean.py",
+                "code": "from cryptography.hazmat.primitives.asymmetric import mlkem\nmlkem.MLKEM1024PrivateKey.generate()\n",
+            },
+        )
+        assert good_audit.status_code == 200
+        assert good_audit.json()["quantumguard_policy_verdict"]["status"] == "PASS"
 
 
 def test_satqkd_erasure_benchmark_fast_mode() -> None:

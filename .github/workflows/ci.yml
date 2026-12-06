@@ -14,6 +14,7 @@ jobs:
   verify-quantumguard:
     name: Pytest, Bandit, Live Fuzz & CBOM Gate (Python 3.13)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -30,8 +31,11 @@ jobs:
           pip install -e ".[dev,bench]"
 
       - name: Run full pytest suite
+        env:
+          PYTHONUNBUFFERED: "1"
+          PYTHONFAULTHANDLER: "1"
         run: |
-          python -m pytest -v
+          python -m pytest -v -s --timeout=120 --timeout-method=thread --durations=10
 
       - name: Run Bandit static security scan
         run: |
@@ -56,6 +60,7 @@ jobs:
   formal-verification-tamarin:
     name: Tamarin Prover Symbolic Verification (Ubuntu 24.04)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository

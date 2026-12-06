@@ -27,12 +27,22 @@ from quantumguard.guard import (
     run_attack_suite_async,
 )
 from quantumguard.tunnel import (
-    FT_APP_DATA,
     FT_CLIENT_HELLO,
     TunnelClient,
     TunnelServer,
     run_local_proxy_bridge,
 )
+
+
+async def _close_server_bounded(srv: asyncio.AbstractServer) -> None:
+    srv.close()
+    if hasattr(srv, "close_clients"):
+        srv.close_clients()
+    try:
+        await asyncio.wait_for(srv.wait_closed(), timeout=2.0)
+    except TimeoutError:
+        if hasattr(srv, "abort_clients"):
+            srv.abort_clients()
 
 
 def test_live_encrypted_tunnel_echo_and_ratchet() -> None:
@@ -119,11 +129,9 @@ def test_live_tcp_proxy_bridge_end_to_end() -> None:
             w.close()
             await w.wait_closed()
         finally:
-            proxy_srv.close()
-            await proxy_srv.wait_closed()
+            await _close_server_bounded(proxy_srv)
             await tunnel_srv.stop()
-            upstream_srv.close()
-            await upstream_srv.wait_closed()
+            await _close_server_bounded(upstream_srv)
 
     asyncio.run(_scenario())
 
@@ -210,7 +218,6 @@ def test_asymmetric_abort_and_server_hello_downgrade_firewall() -> None:
             with pytest.raises((DowngradeBlockedError, asyncio.IncompleteReadError, ConnectionError)):
                 await client.connect("127.0.0.1", r_port, timeout=2.0)
         finally:
-            rogue.close()
-            await rogue.wait_closed()
+            await _close_server_bounded(rogue)
 
     asyncio.run(_abort_server_scenario())

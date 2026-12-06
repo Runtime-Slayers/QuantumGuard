@@ -205,7 +205,13 @@ class TunnelServer:
     async def stop(self) -> None:
         if self._server is not None:
             self._server.close()
-            await self._server.wait_closed()
+            if hasattr(self._server, "close_clients"):
+                self._server.close_clients()
+            try:
+                await asyncio.wait_for(self._server.wait_closed(), timeout=2.0)
+            except TimeoutError:
+                if hasattr(self._server, "abort_clients"):
+                    self._server.abort_clients()
             self._server = None
 
     async def serve_forever(self) -> None:
