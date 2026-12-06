@@ -1,0 +1,42 @@
+name: QuantumGuard CNSA 2.0 CBOM Gate
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cbom-compliance-gate:
+    name: Automated CycloneDX CBOM Audit (NSA CNSA 2.0 / EO 14412 / India CII)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install QuantumGuard
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Verify FIPS 203/204 Cryptographic Primitives & Run CBOM Gate
+        run: |
+          python -m quantumguard audit . --output cbom.json
+
+      - name: Upload CycloneDX 1.6 CBOM Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quantumguard-cyclonedx-cbom
+          path: cbom.json
+          retention-days: 30

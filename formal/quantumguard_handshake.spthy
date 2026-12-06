@@ -1,0 +1,254 @@
+/*
+ * QuantumGuard v0.2.0 — Formal Symbolic Security Model (Tamarin Prover 1.12+)
+ *
+ * Models the CNSA 2.0 + ETSI GS QKD 014 3-message + commit-barrier protocol:
+ *   1. ClientHello (C -> S): suite_cnsa2, ECDH P-384 + ML-KEM-1024 ek, qkd_key_id, nc, pkC, ML-DSA-87 sig
+ *   2. ServerHello (S -> C): suite_cnsa2, ECDH P-384 + ML-KEM-1024 ct, qkd_key_id, nc, ns, pkS, ML-DSA-87 sig
+ *   3. ClientFinish (C -> S): qg_mac(k_mac, <'CLIENT_FINISH', H(CH || SH)>)
+ *   4. SERVER_COMMIT_ACK (S -> C): qg_mac(k_mac, <'SERVER_COMMIT_ACK', H(CH || SH)>)
+ *   5. AppData (C -> S): senc(~payload, k_c2s) emitted ONLY after Client verifies SERVER_COMMIT_ACK
+ *
+ * Threat Model:
+ *   - Full Dolev-Yao network adversary
+ *   - Explicit classical ECDH P-384 compromise rules modeling a Cryptographically Relevant
+ *     Quantum Computer (CRQC) recovering ephemeral EC scalars (~ec_c / ~ec_s);
+ *     post-quantum session_key_secrecy MUST still hold via K_QKD and K_MLKEM1024.
+ *   - Linear single-use ETSI 014 QKD token facts modeling one-time key_ID consumption.
+ */
+
+theory QuantumGuard_Handshake
+begin
+
+builtins: hashing, signing, diffie-hellman, symmetric-encryption
+
+functions:
+    kemenc/2,
+    kemdec/2,
+    kempk/1,
+    hkdf_c2s/4,
+    hkdf_s2c/4,
+    hkdf_mac/4,
+    qg_mac/2,
+    suite_cnsa2/0
+
+equations:
+    kemdec(kemenc(m, kempk(sk)), sk) = m
+
+restriction Equality:
+    "All x y #i. Eq(x, y) @ #i ==> x = y"
+
+restriction Single_Identity_Key:
+    "All A p1 p2 #i #j. RegPk(A, p1) @ #i & RegPk(A, p2) @ #j ==> #i = #j"
+
+/* ===== Long-Term ML-DSA-87 Identity Registration ===== */
+
+rule Register_MLDSA87_Pk:
+    [ Fr(~ltk) ]
+  --[ RegPk($A, pk(~ltk)) ]->
+    [ !Ltk($A, ~ltk)
+    , !Pk($A, pk(~ltk))
+    , Out(pk(~ltk))
+    ]
+
+rule Reveal_MLDSA87_Ltk:
+    [ !Ltk($A, ~ltk) ]
+  --[ LtkReveal($A) ]->
+    [ Out(~ltk) ]
+
+/* ===== ETSI GS QKD 014 Linear Single-Use KME Issuance ===== */
+
+rule KME_Issue_QKD_Pair:
+    [ Fr(~kid), Fr(~k_qkd) ]
+  --[ KMEIssued($C, $S, ~kid) ]->
+    [ QKD_Client_Token($C, $S, ~kid, ~k_qkd)
+    , QKD_Server_Token($C, $S, ~kid, ~k_qkd)
+    , !QKD_Key_Backup(~kid, ~k_qkd)
+    , Out(~kid)
+    ]
+
+rule Reveal_QKD_Key:
+    [ !QKD_Key_Backup(~kid, ~k_qkd) ]
+  --[ QKDLeak(~kid) ]->
+    [ Out(~k_qkd) ]
+
+/* ===== Classical CRQC ECDH P-384 Secret Leak ===== */
+
+rule Reveal_Classical_ECDH_Client:
+    [ !Classical_EC_Key(~ec_c) ]
+  --[ ClassicalECCompromised(~ec_c) ]->
+    [ Out(~ec_c) ]
+
+rule Reveal_Classical_ECDH_Server:
+    [ !Classical_EC_Key(~ec_s) ]
+  --[ ClassicalECCompromised(~ec_s) ]->
+    [ Out(~ec_s) ]
+
+/* ===== Protocol Step 1: Client sends ClientHello ===== */
+
+rule Client_Send_ClientHello:
+    let
+        ec_pub_c = 'g'^~ec_c
+        ek_kem = kempk(~sk_kem)
+        ch_body = <'CH', suite_cnsa2, ec_pub_c, ek_kem, ~kid, ~nc, pk(~skC)>
+        ch = <ch_body, sign(ch_body, ~skC)>
+    in
+    [ !Ltk($C, ~skC)
+    , !Pk($S, pkS)
+    , QKD_Client_Token($C, $S, ~kid, ~k_qkd)
+    , Fr(~ec_c)
+    , Fr(~sk_kem)
+    , Fr(~nc)
+    ]
+  --[ ClientStarted($C, $S, ~kid, ~nc) ]->
+    [ Out(ch)
+    , !Classical_EC_Key(~ec_c)
+    , Client_Wait_ServerHello($C, $S, ~skC, pkS, ~ec_c, ~sk_kem, ~kid, ~k_qkd, ~nc, ch)
+    ]
+
+/* ===== Protocol Step 2: Server verifies ClientHello, sends ServerHello ===== */
+
+rule Server_Recv_ClientHello_Send_ServerHello:
+    let
+        ch_body = <'CH', suite_cnsa2, ec_pub_c, ek_kem, ~kid, nc, pkC>
+        ch = <ch_body, sigC>
+        ec_pub_s = 'g'^~ec_s
+        kem_ct = kemenc(~m_kem, ek_kem)
+        k_p384 = ec_pub_c^~ec_s
+        sh_body = <'SH', suite_cnsa2, ec_pub_s, kem_ct, ~kid, nc, ~ns, pk(~skS)>
+        sh = <sh_body, sign(<ch, sh_body>, ~skS)>
+        transcript = h(<ch, sh>)
+        k_c2s = hkdf_c2s(~k_qkd, ~m_kem, k_p384, <transcript, suite_cnsa2, ~kid>)
+        k_s2c = hkdf_s2c(~k_qkd, ~m_kem, k_p384, <transcript, suite_cnsa2, ~kid>)
+        k_mac = hkdf_mac(~k_qkd, ~m_kem, k_p384, <transcript, suite_cnsa2, ~kid>)
+    in
+    [ !Ltk($S, ~skS)
+    , !Pk($C, pkC)
+    , QKD_Server_Token($C, $S, ~kid, ~k_qkd)
+    , In(ch)
+    , Fr(~ec_s)
+    , Fr(~m_kem)
+    , Fr(~ns)
+    ]
+  --[ Eq(verify(sigC, ch_body, pkC), true)
+    , ServerRunning($S, $C, ~kid, transcript, k_c2s, k_s2c)
+    ]->
+    [ Out(sh)
+    , !Classical_EC_Key(~ec_s)
+    , Server_Wait_ClientFinish($S, $C, ~kid, transcript, k_c2s, k_s2c, k_mac)
+    ]
+
+/* ===== Protocol Step 3: Client verifies ServerHello, sends ClientFinish ===== */
+
+rule Client_Recv_ServerHello_Send_ClientFinish:
+    let
+        sh_body = <'SH', suite_cnsa2, ec_pub_s, kem_ct, ~kid, ~nc, ns, pkS>
+        sh = <sh_body, sigS>
+        m_kem = kemdec(kem_ct, ~sk_kem)
+        k_p384 = ec_pub_s^~ec_c
+        transcript = h(<ch, sh>)
+        k_c2s = hkdf_c2s(~k_qkd, m_kem, k_p384, <transcript, suite_cnsa2, ~kid>)
+        k_s2c = hkdf_s2c(~k_qkd, m_kem, k_p384, <transcript, suite_cnsa2, ~kid>)
+        k_mac = hkdf_mac(~k_qkd, m_kem, k_p384, <transcript, suite_cnsa2, ~kid>)
+        cf = <'CF', qg_mac(k_mac, <'CLIENT_FINISH', transcript>)>
+    in
+    [ Client_Wait_ServerHello($C, $S, ~skC, pkS, ~ec_c, ~sk_kem, ~kid, ~k_qkd, ~nc, ch)
+    , In(sh)
+    ]
+  --[ Eq(verify(sigS, <ch, sh_body>, pkS), true)
+    , ClientRunning($C, $S, ~kid, transcript, k_c2s, k_s2c)
+    ]->
+    [ Out(cf)
+    , Client_Wait_CommitAck($C, $S, ~kid, transcript, k_c2s, k_s2c, k_mac)
+    ]
+
+/* ===== Protocol Step 4: Server verifies ClientFinish, commits & sends SERVER_COMMIT_ACK ===== */
+
+rule Server_Recv_ClientFinish_Send_CommitAck:
+    let
+        expected_cf = qg_mac(k_mac, <'CLIENT_FINISH', transcript>)
+        ack_msg = <'ACK', qg_mac(k_mac, <'SERVER_COMMIT_ACK', transcript>)>
+    in
+    [ Server_Wait_ClientFinish($S, $C, ~kid, transcript, k_c2s, k_s2c, k_mac)
+    , In(<'CF', tag_cf>)
+    ]
+  --[ Eq(tag_cf, expected_cf)
+    , ServerCommitted($S, $C, ~kid, transcript, k_c2s, k_s2c)
+    ]->
+    [ Out(ack_msg)
+    ]
+
+/* ===== Protocol Step 5: Client verifies SERVER_COMMIT_ACK barrier, unlocks AppData ===== */
+
+rule Client_Recv_CommitAck:
+    let
+        expected_ack = qg_mac(k_mac, <'SERVER_COMMIT_ACK', transcript>)
+    in
+    [ Client_Wait_CommitAck($C, $S, ~kid, transcript, k_c2s, k_s2c, k_mac)
+    , In(<'ACK', tag_ack>)
+    ]
+  --[ Eq(tag_ack, expected_ack)
+    , ClientCommitAckVerified($C, $S, ~kid, transcript, k_c2s, k_s2c)
+    ]->
+    [ Client_Session_Ready($C, $S, ~kid, transcript, k_c2s, k_s2c) ]
+
+rule Client_Transmit_AppData:
+    [ Client_Session_Ready($C, $S, ~kid, transcript, k_c2s, k_s2c)
+    , Fr(~payload)
+    ]
+  --[ ClientSendAppData($C, $S, ~kid, transcript, k_c2s, k_s2c) ]->
+    [ Out(senc(~payload, k_c2s)) ]
+
+/* ===== Formal Security Lemmas ===== */
+
+/* 1. Sanity check: honest protocol completes full handshake + AppData send */
+lemma executable:
+    exists-trace
+    "Ex C S kid tc kc ks #i #j #m.
+        ServerCommitted(S, C, kid, tc, kc, ks) @ #m
+      & ClientCommitAckVerified(C, S, kid, tc, kc, ks) @ #j
+      & ClientSendAppData(C, S, kid, tc, kc, ks) @ #i
+      & #m < #j & #j < #i
+      & not (Ex A #r. LtkReveal(A) @ #r)
+      & not (Ex k #r. QKDLeak(k) @ #r)
+      & not (Ex e #r. ClassicalECCompromised(e) @ #r)"
+
+/* 2. Session key secrecy EVEN IF classical ECDH P-384 ephemeral scalars are compromised */
+lemma session_key_secrecy:
+    "All C S kid tc kc ks #i.
+        ClientCommitAckVerified(C, S, kid, tc, kc, ks) @ #i
+      & not (Ex #r. LtkReveal(C) @ #r)
+      & not (Ex #r. LtkReveal(S) @ #r)
+      & not (Ex #r. QKDLeak(kid) @ #r)
+      ==>
+        not (Ex #a. K(kc) @ #a) & not (Ex #b. K(ks) @ #b)"
+
+/* 3. Mutual authentication (injective agreement on transcript & qkd_key_id) */
+lemma mutual_authentication:
+    "(All C S kid tc kc ks #i.
+        ClientCommitAckVerified(C, S, kid, tc, kc, ks) @ #i
+      & not (Ex #r. LtkReveal(C) @ #r)
+      & not (Ex #r. LtkReveal(S) @ #r)
+      & not (Ex #r. QKDLeak(kid) @ #r)
+      ==> (Ex #j. ServerCommitted(S, C, kid, tc, kc, ks) @ #j & #j < #i
+           & not (Ex C2 S2 #i2. ClientCommitAckVerified(C2, S2, kid, tc, kc, ks) @ #i2 & not (#i2 = #i))))
+   & (All S C kid tc kc ks #i.
+        ServerCommitted(S, C, kid, tc, kc, ks) @ #i
+      & not (Ex #r. LtkReveal(C) @ #r)
+      & not (Ex #r. LtkReveal(S) @ #r)
+      & not (Ex #r. QKDLeak(kid) @ #r)
+      ==> (Ex #j. ClientRunning(C, S, kid, tc, kc, ks) @ #j & #j < #i
+           & not (Ex S2 C2 #i2. ServerCommitted(S2, C2, kid, tc, kc, ks) @ #i2 & not (#i2 = #i))))"
+
+/* 4. Commit barrier consistency: Client never transmits AppData before verified SERVER_COMMIT_ACK */
+lemma commit_barrier_consistency:
+    "All C S kid tc kc ks #i.
+        ClientSendAppData(C, S, kid, tc, kc, ks) @ #i
+      & not (Ex #r. LtkReveal(C) @ #r)
+      & not (Ex #r. LtkReveal(S) @ #r)
+      & not (Ex #r. QKDLeak(kid) @ #r)
+      ==> (Ex #j #m.
+            ClientCommitAckVerified(C, S, kid, tc, kc, ks) @ #j
+          & ServerCommitted(S, C, kid, tc, kc, ks) @ #m
+          & #m < #j & #j < #i)"
+
+end

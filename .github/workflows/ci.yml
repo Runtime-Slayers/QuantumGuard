@@ -1,0 +1,75 @@
+name: QuantumGuard Test, Security & Benchmark CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-quantumguard:
+    name: Pytest, Bandit, Live Fuzz & CBOM Gate (Python 3.13)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install package with dev and benchmark extras
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,bench]"
+
+      - name: Run full pytest suite
+        run: |
+          python -m pytest -v
+
+      - name: Run Bandit static security scan
+        run: |
+          python -m bandit -r quantumguard -ll
+
+      - name: Run 1,000-attack live downgrade firewall fuzz suite
+        run: |
+          python -m quantumguard attack-test --spawn-local --count 1000
+
+      - name: Verify self-audit passes CNSA 2.0 CBOM Gate
+        run: |
+          python -m quantumguard audit quantumguard
+
+      - name: Run TEC 91011:2026 / dudect timing side-channel check
+        run: |
+          python -m quantumguard sidechannel-check --samples 2000
+
+      - name: Smoke-test LEO Sat-QKD + Erasure QEC benchmark
+        run: |
+          python benchmarks/satqkd_erasure_bench.py --fast
+
+  formal-verification-tamarin:
+    name: Tamarin Prover Symbolic Verification (Ubuntu 24.04)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Maude and Tamarin Prover 1.12.0
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends maude libgmp10 curl
+          curl -fL https://github.com/tamarin-prover/tamarin-prover/releases/download/1.12.0/tamarin-prover-1.12.0-linux64-ubuntu.tar.gz -o /tmp/tamarin.tar.gz
+          sudo tar -xzf /tmp/tamarin.tar.gz -C /usr/local/bin/
+          sudo chmod +x /usr/local/bin/tamarin-prover
+          tamarin-prover --version
+
+      - name: Prove QuantumGuard Handshake Security Lemmas
+        run: |
+          tamarin-prover --prove formal/quantumguard_handshake.spthy

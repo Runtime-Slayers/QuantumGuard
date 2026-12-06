@@ -1,0 +1,26 @@
+# Build & packaging artifacts
+dist/
+build/
+*.egg-info/
+*.whl
+*.tar.gz
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Ephemeral scan & local reference files (SECURITY_AUDIT_REPORT.md remains tracked)
+audit_pip.json
+audit_semgrep.json
+cbom.json
+deep-research-report.md
+encrypted.txt
+encryption_breach_landscape_report.md
+
+# OS & editor junk
+.DS_Store
+Thumbs.db

@@ -1,0 +1,89 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quantumguard-cnsa2"
+version = "0.2.0"
+description = "CNSA 2.0 Hybrid PQC (SecP384r1MLKEM1024 + ML-DSA-87) + ETSI GS QKD 014 Transport, Downgrade Firewall & Automated CBOM CI Gate"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [
+    { name = "Runtime-Slayers Research Group" },
+]
+keywords = [
+    "post-quantum-cryptography",
+    "cnsa-2.0",
+    "ml-kem-1024",
+    "ml-dsa-87",
+    "qkd",
+    "etsi-014",
+    "cbom",
+    "cyclonedx",
+    "downgrade-firewall",
+    "fips-203",
+    "fips-204",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security :: Cryptography",
+    "Typing :: Typed",
+]
+dependencies = [
+    "cryptography>=50.0.0",
+    "fastapi>=0.165.1",
+    "starlette>=1.10.0",
+    "anyio>=4.16.0",
+    "uvicorn>=0.30.0",
+    "httpx>=0.27.0",
+    "pydantic>=2.8.0",
+    "rich>=13.0.0",
+]
+
+[project.optional-dependencies]
+bench = [
+    "numpy>=2.0.0",
+    "scipy>=1.14.0",
+    "stim>=1.14.0",
+    "pymatching>=2.2.0",
+    "ldpc>=2.3.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "bandit>=1.7.0",
+    "ruff>=0.15.0",
+    "pip-audit>=2.10.0",
+    "hypothesis>=6.150.0",
+    "schemathesis>=4.30.0",
+    "numpy>=2.0.0",
+    "scipy>=1.14.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Runtime-Slayers/QuantumGuard"
+Repository = "https://github.com/Runtime-Slayers/QuantumGuard"
+Documentation = "https://github.com/Runtime-Slayers/QuantumGuard#readme"
+Issues = "https://github.com/Runtime-Slayers/QuantumGuard/issues"
+Security = "https://github.com/Runtime-Slayers/QuantumGuard/blob/main/SECURITY_AUDIT_REPORT.md"
+
+[project.scripts]
+quantumguard = "quantumguard.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["quantumguard*"]
+
+[tool.setuptools.package-data]
+quantumguard = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"

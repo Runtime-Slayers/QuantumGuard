@@ -1,0 +1,353 @@
+"""
+QuantumGuard Interactive FastAPI Security Console & Demo Server.
+
+Allows engineers, reviewers, and auditors to:
+1. Run a live CNSA 2.0 (SecP384r1MLKEM1024 + ML-DSA-87 + ETSI 014) socket handshake
+2. Trigger live downgrade, Key-ID swap, replay, and asymmetric-abort attacks
+3. Audit Python/C/JS/Config snippets for CycloneDX CBOM & CNSA 2.0 compliance
+"""
+
+from __future__ import annotations
+
+import re
+import secrets
+import tempfile
+import unicodedata
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
+
+from quantumguard.cbom_scanner import audit_path, generate_cyclonedx_cbom
+from quantumguard.crypto_core import SimulatedLEOBB84Provider, verify_fips_sizes
+from quantumguard.guard import run_attack_suite_async
+from quantumguard.tunnel import TunnelClient, TunnelServer
+
+app = FastAPI(
+    title="QuantumGuard CNSA 2.0 + ETSI 014 Console",
+    version="0.2.0",
+    description="Live CNSA 2.0 Hybrid PQC + ETSI GS QKD 014 Transport, Downgrade Firewall & CBOM Gate",
+)
+
+MAX_HTTP_BODY_BYTES: int = 256 * 1024  # 256 KiB ceiling prior to JSON decoding
+
+_WINDOWS_RESERVED_STEMS: frozenset[str] = frozenset(
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    }
+)
+_ALLOWED_FILENAME_RE = re.compile(
+    r"^(?:Dockerfile|[A-Za-z0-9][A-Za-z0-9._-]{0,58}\.(?:py|c|cpp|h|js|ts|yml|yaml|conf))$"
+)
+
+
+def validate_snippet_filename(raw_name: str) -> str:
+    """Strictly validate snippet filename against traversal, NUL bytes & Windows reserved stems."""
+    normalized = unicodedata.normalize("NFC", raw_name)
+    if not normalized or "\x00" in normalized or "/" in normalized or "\\" in normalized or ".." in normalized:
+        raise ValueError("Invalid filename characters or path traversal")
+    if not _ALLOWED_FILENAME_RE.match(normalized):
+        raise ValueError("Filename must be Dockerfile or <name>.(py|c|cpp|h|js|ts|yml|yaml|conf)")
+    stem = normalized.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED_STEMS:
+        raise ValueError("Reserved OS device filename rejected")
+    return normalized
+
+
+def _attach_security_headers(response: Response) -> Response:
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"
+    )
+    return response
+
+
+@app.middleware("http")
+async def security_hardening_middleware(
+    request: Request,
+    call_next: Callable[[Request], Awaitable[Response]],
+) -> Response:
+    """Enforce raw HTTP request size limit and mandatory defensive response headers."""
+    cl_header = request.headers.get("content-length")
+    if cl_header is not None:
+        try:
+            cl_val = int(cl_header)
+        except ValueError:
+            return _attach_security_headers(
+                JSONResponse({"detail": "Invalid Content-Length header"}, status_code=400)
+            )
+        if cl_val < 0:
+            return _attach_security_headers(
+                JSONResponse({"detail": "Negative Content-Length header"}, status_code=400)
+            )
+        if cl_val > MAX_HTTP_BODY_BYTES:
+            return _attach_security_headers(
+                JSONResponse({"detail": "Request payload exceeds 256 KiB limit"}, status_code=413)
+            )
+
+    if request.method in {"POST", "PUT", "PATCH"}:
+        raw_body = await request.body()
+        if len(raw_body) > MAX_HTTP_BODY_BYTES:
+            return _attach_security_headers(
+                JSONResponse({"detail": "Request payload exceeds 256 KiB limit"}, status_code=413)
+            )
+
+    response = await call_next(request)
+    return _attach_security_headers(response)
+
+
+class HandshakeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    payload: StrictStr = Field(
+        default="Telemetry: CNSA 2.0 + ETSI GS QKD 014 verified payload",
+        max_length=8192,
+    )
+    altitude_km: float = Field(default=500.0, ge=200.0, le=2000.0)
+    elevation_deg: float = Field(default=35.0, ge=10.0, le=90.0)
+
+    @field_validator("altitude_km", "elevation_deg", mode="before")
+    @classmethod
+    def _strict_numeric_no_bool_or_str(cls, value: Any) -> Any:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("Expected numeric value (not bool or string)")
+        return value
+
+
+class AttackRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    n_attacks: int = Field(default=120, ge=6, le=2000)
+    seed: int = Field(default=42)
+
+
+class SnippetAuditRequest(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    filename: str = Field(default="sample.py", min_length=1, max_length=64)
+    code: str = Field(max_length=100_000)
+
+    @field_validator("filename")
+    @classmethod
+    def _check_filename(cls, value: str) -> str:
+        return validate_snippet_filename(value)
+
+
+_DASHBOARD_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>QuantumGuard — CNSA 2.0 + ETSI 014 Console</title>
+<style>
+  :root { --bg: #0b101b; --card: #121a2b; --border: #23314d; --text: #e6edf7; --muted: #93a4c3; --accent: #38bdf8; --ok: #22c55e; --bad: #ef4444; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); padding: 24px; }
+  .wrap { max-width: 1120px; margin: 0 auto; }
+  h1 { margin: 0 0 6px; font-size: 1.7rem; color: var(--accent); }
+  .sub { color: var(--muted); margin-bottom: 22px; font-size: 0.95rem; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 18px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 18px; }
+  h2 { margin: 0 0 10px; font-size: 1.08rem; }
+  label { display: block; font-size: 0.85rem; color: var(--muted); margin: 8px 0 4px; }
+  input, textarea, select { width: 100%; background: #090e17; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; font-family: ui-monospace, monospace; font-size: 0.86rem; }
+  button { margin-top: 12px; background: var(--accent); color: #05111e; font-weight: 700; border: 0; border-radius: 6px; padding: 9px 14px; cursor: pointer; }
+  button.danger { background: #f97316; }
+  pre { background: #070b13; border: 1px solid var(--border); border-radius: 6px; padding: 10px; overflow-x: auto; font-size: 0.8rem; max-height: 300px; white-space: pre-wrap; word-break: break-word; }
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.78rem; font-weight: 700; margin-bottom: 8px; }
+  .ok { background: rgba(34,197,94,0.16); color: var(--ok); border: 1px solid var(--ok); }
+  .bad { background: rgba(239,68,68,0.16); color: var(--bad); border: 1px solid var(--bad); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>QuantumGuard CNSA 2.0 + ETSI GS QKD 014 Console</h1>
+  <div class="sub">Real FIPS 203 ML-KEM-1024 + ECDH P-384 (RFC 10024, 1665 B) + FIPS 204 ML-DSA-87 + Downgrade Firewall + CycloneDX CBOM Gate</div>
+  <div class="grid">
+    <div class="card">
+      <h2>1. Live Encrypted Handshake &amp; Echo</h2>
+      <label>Payload Message (AES-256-GCM)</label>
+      <input id="hsPayload" value="ISRO TDS-01 QKD + CNSA 2.0 Telemetry Frame" />
+      <label>LEO Altitude (km) / Elevation (deg)</label>
+      <div style="display:flex;gap:8px;">
+        <input id="altKm" type="number" value="500" />
+        <input id="elDeg" type="number" value="35" />
+      </div>
+      <button onclick="runHandshake()">Execute Live Socket Handshake</button>
+      <div id="hsStatus"></div>
+      <pre id="hsOut">Click to run live TCP ML-KEM-1024 + P-384 + ML-DSA-87 handshake...</pre>
+    </div>
+
+    <div class="card">
+      <h2>2. Active Downgrade &amp; Replay Firewall</h2>
+      <label>Adversarial Attack Count (6 live vectors)</label>
+      <input id="atkCount" type="number" value="120" min="6" max="2000" />
+      <button class="danger" onclick="runAttacks()">Launch Live Red-Team Fuzz</button>
+      <div id="atkStatus"></div>
+      <pre id="atkOut">Fires stripped-PQ, classical-suite, sig-tamper, Key-ID swap, replay &amp; asymmetric-abort probes...</pre>
+    </div>
+
+    <div class="card">
+      <h2>3. Automated CBOM CI Scanner</h2>
+      <label>Filename (.py, .c, .js, .conf, Dockerfile)</label>
+      <input id="cbomFile" value="legacy_auth.py" />
+      <label>Source Snippet</label>
+      <textarea id="cbomCode" rows="5">from cryptography.hazmat.primitives.asymmetric import rsa, ec
+k1 = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+k2 = ec.generate_private_key(ec.SECP256R1())</textarea>
+      <button onclick="runAudit()">Scan &amp; Generate CycloneDX CBOM</button>
+      <div id="cbomStatus"></div>
+      <pre id="cbomOut">Click to AST-scan snippet against CNSA 2.0 / EO 14412 / India CII...</pre>
+    </div>
+  </div>
+</div>
+<script>
+function setBadge(elId, ok, text) {
+  const el = document.getElementById(elId);
+  el.textContent = "";
+  const span = document.createElement("span");
+  span.className = "pill " + (ok ? "ok" : "bad");
+  span.textContent = text;
+  el.appendChild(span);
+}
+
+async function runHandshake() {
+  const out = document.getElementById("hsOut");
+  out.textContent = "Running real TCP socket handshake...";
+  const res = await fetch("/api/handshake", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({
+      payload: document.getElementById("hsPayload").value,
+      altitude_km: parseFloat(document.getElementById("altKm").value),
+      elevation_deg: parseFloat(document.getElementById("elDeg").value)
+    })
+  });
+  const data = await res.json();
+  setBadge("hsStatus", res.ok && data.echo_verified, data.echo_verified ? "HANDSHAKE & AES-256-GCM VERIFIED" : "FAILED");
+  out.textContent = JSON.stringify(data, null, 2);
+}
+
+async function runAttacks() {
+  const out = document.getElementById("atkOut");
+  out.textContent = "Launching live adversarial probes...";
+  const res = await fetch("/api/attack-test", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({ n_attacks: parseInt(document.getElementById("atkCount").value, 10) })
+  });
+  const data = await res.json();
+  setBadge("atkStatus", data.bypassed_attacks === 0, data.bypassed_attacks === 0 ? "0 BYPASSES — ALL ATTACKS BLOCKED" : "BYPASS DETECTED");
+  out.textContent = JSON.stringify(data, null, 2);
+}
+
+async function runAudit() {
+  const out = document.getElementById("cbomOut");
+  out.textContent = "Running AST + regex CBOM scan...";
+  const res = await fetch("/api/audit-snippet", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({
+      filename: document.getElementById("cbomFile").value,
+      code: document.getElementById("cbomCode").value
+    })
+  });
+  const data = await res.json();
+  const verdict = data.quantumguard_policy_verdict || {};
+  setBadge("cbomStatus", verdict.status === "PASS", "POLICY VERDICT: " + (verdict.status || "ERROR"));
+  out.textContent = JSON.stringify(data, null, 2);
+}
+</script>
+</body>
+</html>
+"""
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index() -> str:
+    return _DASHBOARD_HTML
+
+
+@app.get("/api/fips-selftest")
+async def api_fips_selftest() -> dict[str, Any]:
+    report = verify_fips_sizes()
+    return {
+        "backend": report.backend,
+        "mlkem1024_ek_bytes": report.mlkem1024_ek_bytes,
+        "mlkem1024_ct_bytes": report.mlkem1024_ct_bytes,
+        "mlkem1024_ss_bytes": report.mlkem1024_ss_bytes,
+        "mldsa87_pk_bytes": report.mldsa87_pk_bytes,
+        "mldsa87_sig_bytes": report.mldsa87_sig_bytes,
+        "p384_point_bytes": report.p384_point_bytes,
+        "hybrid_share_bytes": report.hybrid_share_bytes,
+        "roundtrip_ok": report.mlkem_roundtrip_ok and report.mldsa_roundtrip_ok,
+    }
+
+
+@app.post("/api/handshake")
+async def api_handshake(req: HandshakeRequest) -> dict[str, Any]:
+    provider = SimulatedLEOBB84Provider(
+        kms_pool_secret=secrets.token_bytes(32),
+        altitude_km=req.altitude_km,
+        elevation_deg=req.elevation_deg,
+    )
+    server = TunnelServer(host="127.0.0.1", port=0, key_provider=provider)
+    port = await server.start()
+    try:
+        client = TunnelClient(key_provider=provider)
+        reader, writer, channel, telemetry = await client.connect("127.0.0.1", port)
+        try:
+            raw = req.payload.encode("utf-8")
+            await client.send_encrypted(writer, channel, raw)
+            echoed = await client.recv_encrypted(reader, channel)
+            epoch_after = await client.ratchet(reader, writer, channel)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        return {
+            "echo_verified": echoed == raw,
+            "ratchet_epoch_verified": epoch_after == 1,
+            "telemetry": telemetry.__dict__,
+        }
+    finally:
+        await server.stop()
+
+
+@app.post("/api/attack-test")
+async def api_attack_test(req: AttackRequest) -> dict[str, Any]:
+    provider = SimulatedLEOBB84Provider(kms_pool_secret=secrets.token_bytes(32))
+    server = TunnelServer(host="127.0.0.1", port=0, key_provider=provider)
+    port = await server.start()
+    try:
+        report = await run_attack_suite_async("127.0.0.1", port, n_attacks=req.n_attacks, seed=req.seed)
+        return {
+            "target": report.target,
+            "total_attacks": report.total_attacks,
+            "blocked_attacks": report.blocked_attacks,
+            "bypassed_attacks": report.bypassed_attacks,
+            "duration_sec": report.duration_sec,
+            "breakdown_by_vector": report.breakdown_by_vector,
+        }
+    finally:
+        await server.stop()
+
+
+@app.post("/api/audit-snippet")
+async def api_audit_snippet(req: SnippetAuditRequest) -> dict[str, Any]:
+    try:
+        safe_name = validate_snippet_filename(req.filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fpath = Path(tmpdir) / safe_name
+        fpath.write_text(req.code, encoding="utf-8")
+        report = audit_path(tmpdir)
+        return generate_cyclonedx_cbom(report)

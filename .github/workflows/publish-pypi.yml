@@ -1,0 +1,100 @@
+name: Publish QuantumGuard to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      repository_target:
+        description: "Publish target (pypi or testpypi)"
+        required: true
+        default: "pypi"
+        type: choice
+        options:
+          - pypi
+          - testpypi
+
+permissions:
+  contents: read
+
+jobs:
+  build-dist:
+    name: Build Wheel & Sdist + Verify Gates
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install build tooling & runtime package
+        run: |
+          python -m pip install --upgrade pip
+          pip install build twine
+          pip install -e ".[dev,bench]"
+
+      - name: Run full assurance tests & CBOM gate before package release
+        run: |
+          python -m quantumguard audit .
+          python -m bandit -r quantumguard -ll
+          python -m ruff check quantumguard --select S,B,E,F --ignore E501
+          python -m pytest tests/test_crypto_core.py tests/test_wycheproof_and_kat.py -v
+
+      - name: Build distribution wheel and sdist
+        run: |
+          python -m build
+          python -m twine check dist/*
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: quantumguard-cnsa2-dists
+          path: dist/*
+
+  publish-pypi:
+    name: Publish quantumguard-cnsa2 via PyPI Trusted Publishing (OIDC)
+    needs: build-dist
+    if: github.event_name == 'release' || inputs.repository_target == 'pypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/quantumguard-cnsa2
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: quantumguard-cnsa2-dists
+          path: dist/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-testpypi:
+    name: Publish quantumguard-cnsa2 to TestPyPI (Manual Dispatch)
+    needs: build-dist
+    if: github.event_name == 'workflow_dispatch' && inputs.repository_target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/quantumguard-cnsa2
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: quantumguard-cnsa2-dists
+          path: dist/
+
+      - name: Publish to TestPyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/

@@ -1,0 +1,583 @@
+"""
+QuantumGuard Automated Cryptographic Bill of Materials (CBOM) Scanner & CI Policy Gate.
+
+Recursively scans Python (via AST analysis) and C/C++/JS/TS/Config/Dockerfile/YAML
+files (via context-aware rules) to produce a CycloneDX v1.6 JSON CBOM mapped to:
+- NSA CNSA 2.0 (Jan 1, 2027 NSS gate) & NSA Advisory PP-26-4956 (Dec 2, 2026)
+- US Executive Order 14412 (Dec 31, 2030 / Dec 31, 2031)
+- India DST / NQM CII Roadmap & CERT-In CBOM (FY 2027-28 / Dec 2029)
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import re
+import uuid
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+SCAN_EXTENSIONS: frozenset[str] = frozenset(
+    {".py", ".c", ".cpp", ".h", ".js", ".ts", ".yml", ".yaml", ".conf"}
+)
+SCAN_FILENAMES: frozenset[str] = frozenset({"Dockerfile"})
+SKIP_DIRS: frozenset[str] = frozenset(
+    {".git", "__pycache__", ".pytest_cache", ".venv", "venv", "node_modules", "build", "dist", ".eggs"}
+)
+
+
+@dataclass(frozen=True)
+class CryptoFinding:
+    """Single detected cryptographic asset or policy violation."""
+
+    file_path: str
+    line_number: int
+    algorithm: str
+    primitive: str
+    severity: str  # CRITICAL, HIGH, MEDIUM, INFO
+    compliant_cnsa2: bool
+    compliant_eo14412: bool
+    compliant_india_cii: bool
+    nist_pqc_level: int
+    evidence: str
+    remediation: str
+    rule_id: str
+
+
+@dataclass
+class CBOMReport:
+    """Aggregated CBOM scan results and compliance gate verdict."""
+
+    target_path: str
+    scanned_files: int
+    findings: list[CryptoFinding] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def violations(self) -> list[CryptoFinding]:
+        return [f for f in self.findings if not f.compliant_cnsa2]
+
+    @property
+    def compliant_assets(self) -> list[CryptoFinding]:
+        return [f for f in self.findings if f.compliant_cnsa2]
+
+    @property
+    def exit_code(self) -> int:
+        return 1 if self.violations else 0
+
+    def summary_counts(self) -> dict[str, int]:
+        counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "INFO": 0}
+        for f in self.findings:
+            counts[f.severity] = counts.get(f.severity, 0) + 1
+        return counts
+
+
+def _attr_chain(node: ast.AST) -> str:
+    parts: list[str] = []
+    cur: ast.AST | None = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+    return ".".join(reversed(parts))
+
+
+def _kw_int(call: ast.Call, kw_name: str, positional_idx: int | None = None) -> int | None:
+    for kw in call.keywords:
+        if kw.arg == kw_name and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, int):
+            return int(kw.value.value)
+    if positional_idx is not None and len(call.args) > positional_idx:
+        arg = call.args[positional_idx]
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, int):
+            return int(arg.value)
+    return None
+
+
+def _kw_bool(call: ast.Call, kw_name: str) -> bool | None:
+    for kw in call.keywords:
+        if kw.arg == kw_name and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, bool):
+            return bool(kw.value.value)
+    return None
+
+
+class _PythonCryptoVisitor(ast.NodeVisitor):
+    """AST visitor detecting real cryptographic primitive usage in Python modules."""
+
+    def __init__(self, rel_path: str, source_lines: list[str]) -> None:
+        self.rel_path = rel_path
+        self.source_lines = source_lines
+        self.findings: list[CryptoFinding] = []
+        self.has_mlkem1024 = False
+        self.has_mldsa87 = False
+        self.aliases: dict[str, str] = {}
+
+    def _snippet(self, lineno: int) -> str:
+        if 1 <= lineno <= len(self.source_lines):
+            return self.source_lines[lineno - 1].strip()[:120]
+        return ""
+
+    def _add(
+        self,
+        lineno: int,
+        algorithm: str,
+        primitive: str,
+        severity: str,
+        compliant: bool,
+        nist_level: int,
+        remediation: str,
+        rule_id: str,
+    ) -> None:
+        self.findings.append(
+            CryptoFinding(
+                file_path=self.rel_path,
+                line_number=lineno,
+                algorithm=algorithm,
+                primitive=primitive,
+                severity=severity,
+                compliant_cnsa2=compliant,
+                compliant_eo14412=compliant,
+                compliant_india_cii=compliant,
+                nist_pqc_level=nist_level,
+                evidence=self._snippet(lineno),
+                remediation=remediation,
+                rule_id=rule_id,
+            )
+        )
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        mod = node.module or ""
+        for alias in node.names:
+            name = alias.asname or alias.name
+            self.aliases[name] = f"{mod}.{alias.name}" if mod else alias.name
+        self.generic_visit(node)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            name = alias.asname or alias.name
+            self.aliases[name] = alias.name
+        self.generic_visit(node)
+
+    def _resolve(self, chain: str) -> str:
+        head, *rest = chain.split(".")
+        if head in self.aliases:
+            mapped = self.aliases[head]
+            return ".".join([mapped] + rest) if rest else mapped
+        return chain
+
+    def visit_Call(self, node: ast.Call) -> None:
+        raw_chain = _attr_chain(node.func)
+        resolved = self._resolve(raw_chain)
+        lineno = node.lineno
+
+        # PQC compliant primitives (FIPS 203 / FIPS 204)
+        if "MLKEM1024PrivateKey.generate" in resolved or "MLKEM1024" in raw_chain:
+            self.has_mlkem1024 = True
+            self._add(
+                lineno,
+                "ML-KEM-1024",
+                "kem",
+                "INFO",
+                True,
+                5,
+                "CNSA 2.0 compliant (FIPS 203 Category 5).",
+                "QG-PQC-001",
+            )
+        elif "MLKEM768PrivateKey.generate" in resolved or "MLKEM768" in raw_chain:
+            self._add(
+                lineno,
+                "ML-KEM-768",
+                "kem",
+                "MEDIUM",
+                False,
+                3,
+                "Upgrade ML-KEM-768 to ML-KEM-1024 for strict CNSA 2.0 compliance (allowed only as commercial RFC 10024 expedient).",
+                "QG-CNSA-002",
+            )
+        elif "MLDSA87PrivateKey.generate" in resolved or "MLDSA87" in raw_chain:
+            self.has_mldsa87 = True
+            self._add(
+                lineno,
+                "ML-DSA-87",
+                "signature",
+                "INFO",
+                True,
+                5,
+                "CNSA 2.0 compliant (FIPS 204 Category 5).",
+                "QG-PQC-002",
+            )
+        elif "MLDSA44" in raw_chain or "MLDSA65" in raw_chain:
+            self._add(
+                lineno,
+                "ML-DSA-44/65",
+                "signature",
+                "MEDIUM",
+                False,
+                1 if "44" in raw_chain else 3,
+                "Upgrade to ML-DSA-87 for strict CNSA 2.0 compliance.",
+                "QG-CNSA-003",
+            )
+        # Classical asymmetric key generation / use
+        elif resolved.endswith("rsa.generate_private_key") or raw_chain.endswith("RSA.generate"):
+            ksize = _kw_int(node, "key_size", positional_idx=1) or _kw_int(node, "bits", positional_idx=0) or 2048
+            sev = "CRITICAL" if ksize < 3072 else "HIGH"
+            self._add(
+                lineno,
+                f"RSA-{ksize}",
+                "signature/key-exchange",
+                sev,
+                False,
+                0,
+                "Replace RSA with ML-KEM-1024 (FIPS 203) / ML-DSA-87 (FIPS 204); RSA < 3072 disallowed under PP-26-4956.",
+                "QG-RSA-001",
+            )
+        elif resolved.endswith("dsa.generate_private_key"):
+            self._add(
+                lineno,
+                "DSA",
+                "signature",
+                "CRITICAL",
+                False,
+                0,
+                "Legacy DSA is banned under CNSA 2.0 & PP-26-4956; migrate immediately to ML-DSA-87.",
+                "QG-DSA-001",
+            )
+        elif "X25519PrivateKey" in resolved or "Ed25519PrivateKey" in resolved or "X448" in resolved or "Ed448" in resolved:
+            alg = "X25519" if "X25519" in resolved else ("Ed25519" if "Ed25519" in resolved else "X448/Ed448")
+            self._add(
+                lineno,
+                alg,
+                "key-exchange/signature",
+                "CRITICAL",
+                False,
+                0,
+                f"{alg} flagged by NSA PP-26-4956 Action 1; migrate to SecP384r1MLKEM1024 / ML-DSA-87.",
+                "QG-ECC-256",
+            )
+        elif resolved.endswith("ec.generate_private_key"):
+            curve_str = ast.unparse(node.args[0]) if node.args else ""
+            if any(c in curve_str for c in ("SECP256R1", "SECP256K1", "SECP192R1", "SECP224R1")):
+                self._add(
+                    lineno,
+                    f"EC-{curve_str}",
+                    "key-exchange/signature",
+                    "CRITICAL",
+                    False,
+                    0,
+                    "256-bit and smaller EC curves excluded by NSA PP-26-4956 Action 1; replace with ML-KEM-1024 / ML-DSA-87.",
+                    "QG-ECC-256",
+                )
+            elif "SECP384R1" in curve_str:
+                # Evaluated post-visit: compliant if combined in hybrid SecP384r1MLKEM1024
+                self._add(
+                    lineno,
+                    "ECDH-P384",
+                    "key-agreement",
+                    "INFO",
+                    True,  # adjusted in finalize() if ML-KEM-1024 is absent from module
+                    0,
+                    "P-384 allowed as RFC 10024 SecP384r1MLKEM1024 hybrid component or temporary PP-26-4956 stopgap.",
+                    "QG-ECC-384",
+                )
+        # Broken hashes & symmetric ciphers
+        elif resolved in {"hashlib.md5", "hashlib.sha1"} or resolved.endswith(("hashes.MD5", "hashes.SHA1")):
+            used_for_sec = _kw_bool(node, "usedforsecurity")
+            if used_for_sec is not False:
+                alg = "MD5" if "md5" in resolved.lower() else "SHA-1"
+                self._add(
+                    lineno,
+                    alg,
+                    "hash",
+                    "CRITICAL",
+                    False,
+                    0,
+                    f"{alg} is cryptographically broken; migrate to SHA-384 or SHA-512 per CNSA 2.0.",
+                    "QG-HASH-001",
+                )
+        elif resolved.endswith(("hashes.SHA384", "hashes.SHA512", "hashlib.sha384", "hashlib.sha512")):
+            self._add(
+                lineno,
+                "SHA-384/512",
+                "hash",
+                "INFO",
+                True,
+                5,
+                "CNSA 2.0 compliant hash primitive.",
+                "QG-HASH-384",
+            )
+        elif resolved.endswith("AESGCM"):
+            self._add(
+                lineno,
+                "AES-256-GCM",
+                "ae",
+                "INFO",
+                True,
+                5,
+                "CNSA 2.0 compliant symmetric AEAD (verify 256-bit key length).",
+                "QG-SYM-256",
+            )
+        elif any(c in resolved for c in ("TripleDES", "Blowfish", "ARC4", "CAST5")):
+            self._add(
+                lineno,
+                resolved.split(".")[-1],
+                "block-cipher",
+                "CRITICAL",
+                False,
+                0,
+                "Legacy weak/64-bit cipher banned; migrate to AES-256-GCM.",
+                "QG-SYM-WEAK",
+            )
+
+        self.generic_visit(node)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        chain = _attr_chain(node)
+        if any(bad in chain for bad in ("PROTOCOL_TLSv1", "PROTOCOL_TLSv1_1", "PROTOCOL_TLSv1_2", "TLSVersion.TLSv1_2")):
+            if "TLSv1_3" not in chain:
+                self._add(
+                    node.lineno,
+                    chain,
+                    "protocol",
+                    "HIGH",
+                    False,
+                    0,
+                    "NSA PP-26-4956 Action 2 mandates TLS 1.3 or higher; deprecate TLS <= 1.2.",
+                    "QG-TLS-12",
+                )
+        self.generic_visit(node)
+
+    def finalize(self) -> list[CryptoFinding]:
+        if not self.has_mlkem1024:
+            adjusted: list[CryptoFinding] = []
+            for f in self.findings:
+                if f.rule_id == "QG-ECC-384":
+                    adjusted.append(
+                        CryptoFinding(
+                            file_path=f.file_path,
+                            line_number=f.line_number,
+                            algorithm="ECDH-P384-STANDALONE",
+                            primitive=f.primitive,
+                            severity="HIGH",
+                            compliant_cnsa2=False,
+                            compliant_eo14412=False,
+                            compliant_india_cii=False,
+                            nist_pqc_level=0,
+                            evidence=f.evidence,
+                            remediation="Standalone P-384 is an interim PP-26-4956 stopgap only; pair with ML-KEM-1024 (SecP384r1MLKEM1024).",
+                            rule_id=f.rule_id,
+                        )
+                    )
+                else:
+                    adjusted.append(f)
+            return adjusted
+        return self.findings
+
+
+@dataclass(frozen=True)
+class _RegexRule:
+    rule_id: str
+    pattern: re.Pattern[str]
+    algorithm: str
+    primitive: str
+    severity: str
+    compliant: bool
+    nist_level: int
+    remediation: str
+    extensions: frozenset[str]
+
+
+_NON_PY_RULES: tuple[_RegexRule, ...] = (
+    _RegexRule(
+        rule_id="QG-EXT-RSA",
+        pattern=re.compile(r"\b(RSA_generate_key|generateKeyPairSync?\(\s*['\"]rsa['\"]|openssl\s+genrsa(?:\s+\S{1,64}){0,10}\s+(?:1024|2048)|modulusLength\s*:\s*(?:1024|2048))\b", re.IGNORECASE),
+        algorithm="RSA<=2048",
+        primitive="signature/key-exchange",
+        severity="CRITICAL",
+        compliant=False,
+        nist_level=0,
+        remediation="Replace RSA <= 2048 with ML-KEM-1024 / ML-DSA-87 (CNSA 2.0).",
+        extensions=frozenset({".c", ".cpp", ".h", ".js", ".ts", "Dockerfile", ".yml", ".yaml", ".conf"}),
+    ),
+    _RegexRule(
+        rule_id="QG-EXT-ECC256",
+        pattern=re.compile(r"\b(NID_X9_62_prime256v1|prime256v1|secp256r1|P-256|NID_X25519|X25519|Ed25519)\b"),
+        algorithm="ECC-256/X25519/Ed25519",
+        primitive="key-exchange/signature",
+        severity="CRITICAL",
+        compliant=False,
+        nist_level=0,
+        remediation="Excluded by NSA PP-26-4956 Action 1; migrate to SecP384r1MLKEM1024 / ML-DSA-87.",
+        extensions=frozenset({".c", ".cpp", ".h", ".js", ".ts", "Dockerfile", ".yml", ".yaml", ".conf"}),
+    ),
+    _RegexRule(
+        rule_id="QG-EXT-TLS12",
+        pattern=re.compile(r"(?:ssl_protocols\s+[^#\n]{0,256}TLSv1(?:\.1|\.2)?|TLSv1_2_method|minVersion\s*:\s*['\"]TLSv1\.[012]['\"])", re.IGNORECASE),
+        algorithm="TLS<=1.2",
+        primitive="protocol",
+        severity="HIGH",
+        compliant=False,
+        nist_level=0,
+        remediation="NSA PP-26-4956 Action 2 requires TLS 1.3 only.",
+        extensions=frozenset({".c", ".cpp", ".h", ".js", ".ts", ".conf", ".yml", ".yaml"}),
+    ),
+    _RegexRule(
+        rule_id="QG-EXT-WEAKHASH",
+        pattern=re.compile(r"\b(EVP_md5|EVP_sha1|createHash\(\s*['\"](?:md5|sha1)['\"]|DES-EDE3|3DES)\b", re.IGNORECASE),
+        algorithm="MD5/SHA-1/3DES",
+        primitive="hash/cipher",
+        severity="CRITICAL",
+        compliant=False,
+        nist_level=0,
+        remediation="Replace broken MD5/SHA-1/3DES with SHA-384/512 and AES-256-GCM.",
+        extensions=frozenset({".c", ".cpp", ".h", ".js", ".ts", "Dockerfile", ".conf"}),
+    ),
+)
+
+
+def _scan_python_file(path: Path, rel_path: str) -> list[CryptoFinding]:
+    src = path.read_text(encoding="utf-8", errors="replace")
+    lines = src.splitlines()
+    tree = ast.parse(src, filename=rel_path)
+    visitor = _PythonCryptoVisitor(rel_path, lines)
+    visitor.visit(tree)
+    return visitor.finalize()
+
+
+def _scan_non_python_file(path: Path, rel_path: str) -> list[CryptoFinding]:
+    findings: list[CryptoFinding] = []
+    ext_key = path.name if path.name in SCAN_FILENAMES else path.suffix.lower()
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    for idx, line in enumerate(lines, start=1):
+        bounded_line = line[:16_384]
+        stripped = bounded_line.strip()
+        if not stripped or stripped.startswith(("#", "//", "/*")):
+            continue
+        for rule in _NON_PY_RULES:
+            if ext_key not in rule.extensions:
+                continue
+            if rule.pattern.search(bounded_line):
+                findings.append(
+                    CryptoFinding(
+                        file_path=rel_path,
+                        line_number=idx,
+                        algorithm=rule.algorithm,
+                        primitive=rule.primitive,
+                        severity=rule.severity,
+                        compliant_cnsa2=rule.compliant,
+                        compliant_eo14412=rule.compliant,
+                        compliant_india_cii=rule.compliant,
+                        nist_pqc_level=rule.nist_level,
+                        evidence=stripped[:120],
+                        remediation=rule.remediation,
+                        rule_id=rule.rule_id,
+                    )
+                )
+    return findings
+
+
+def audit_path(target: str | Path) -> CBOMReport:
+    """Recursively scan a file or directory and return a CBOMReport."""
+    root = Path(target).resolve()
+    files: list[Path] = []
+    if root.is_file():
+        files = [root]
+        base = root.parent
+    elif root.is_dir():
+        base = root
+        for p in sorted(root.rglob("*")):
+            if any(part in SKIP_DIRS for part in p.parts):
+                continue
+            if p.is_file() and (p.suffix.lower() in SCAN_EXTENSIONS or p.name in SCAN_FILENAMES):
+                files.append(p)
+    else:
+        raise FileNotFoundError(f"Audit target does not exist: {target}")
+
+    report = CBOMReport(target_path=str(root), scanned_files=len(files))
+    for fpath in files:
+        rel = str(fpath.relative_to(base)) if root.is_dir() else fpath.name
+        try:
+            if fpath.suffix.lower() == ".py":
+                report.findings.extend(_scan_python_file(fpath, rel))
+            else:
+                report.findings.extend(_scan_non_python_file(fpath, rel))
+        except (SyntaxError, RecursionError, ValueError) as exc:
+            report.errors.append(f"ParseError in {rel}: {exc}")
+        except Exception as exc:
+            report.errors.append(f"Error scanning {rel}: {exc}")
+    return report
+
+
+def generate_cyclonedx_cbom(report: CBOMReport) -> dict[str, Any]:
+    """Serialize CBOMReport into CycloneDX v1.6 JSON mapped to CNSA 2.0, EO 14412 & India CII."""
+    components: list[dict[str, Any]] = []
+    for idx, f in enumerate(report.findings, start=1):
+        components.append(
+            {
+                "bom-ref": f"crypto-{idx:04d}-{f.rule_id}",
+                "type": "cryptographic-asset",
+                "name": f.algorithm,
+                "evidence": {
+                    "occurrences": [
+                        {
+                            "location": f"{f.file_path}:{f.line_number}",
+                            "line": f.line_number,
+                            "additionalContext": f.evidence,
+                        }
+                    ]
+                },
+                "cryptoProperties": {
+                    "assetType": "algorithm",
+                    "algorithmProperties": {
+                        "primitive": f.primitive,
+                        "nistQuantumSecurityLevel": f.nist_pqc_level,
+                    },
+                },
+                "properties": [
+                    {"name": "quantumguard:rule_id", "value": f.rule_id},
+                    {"name": "quantumguard:severity", "value": f.severity},
+                    {"name": "quantumguard:cnsa2_compliant", "value": str(f.compliant_cnsa2).lower()},
+                    {"name": "quantumguard:eo14412_compliant", "value": str(f.compliant_eo14412).lower()},
+                    {"name": "quantumguard:india_cii_compliant", "value": str(f.compliant_india_cii).lower()},
+                    {"name": "quantumguard:remediation", "value": f.remediation},
+                ],
+            }
+        )
+
+    violations = report.violations
+    return {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "serialNumber": f"urn:uuid:{uuid.uuid4()}",
+        "version": 1,
+        "metadata": {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "tools": [{"vendor": "Runtime-Slayers", "name": "quantumguard", "version": "0.1.0"}],
+            "component": {"type": "application", "name": Path(report.target_path).name},
+        },
+        "quantumguard_policy_verdict": {
+            "status": "FAIL" if violations else "PASS",
+            "exit_code": report.exit_code,
+            "scanned_files": report.scanned_files,
+            "total_crypto_assets": len(report.findings),
+            "violation_count": len(violations),
+            "compliant_asset_count": len(report.compliant_assets),
+            "severity_breakdown": report.summary_counts(),
+            "frameworks": {
+                "NSA_CNSA_2_0_Jan2027_PP26_4956": "FAIL" if violations else "PASS",
+                "US_EO_14412_Dec2030_2031": "FAIL" if violations else "PASS",
+                "India_CERT_In_DST_CII_FY2027_28": "FAIL" if violations else "PASS",
+            },
+        },
+        "components": components,
+        "findings_raw": [asdict(f) for f in report.findings],
+    }
+
+
+def write_cbom_json(report: CBOMReport, output_path: str | Path) -> Path:
+    dest = Path(output_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    payload = generate_cyclonedx_cbom(report)
+    dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return dest
