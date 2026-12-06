@@ -14,9 +14,11 @@ Implements:
 from __future__ import annotations
 
 import abc
+import asyncio
 import base64
 import binascii
 from collections import deque
+import contextlib
 import hashlib
 import hmac
 import math
@@ -834,3 +836,10 @@ class AES256GCMChannel:
 
 def generate_random_nonce(nbytes: int = 32) -> bytes:
     return secrets.token_bytes(nbytes)
+
+
+async def close_writer_bounded(writer: Any, timeout: float = 2.0) -> None:
+    """Close an asyncio StreamWriter and await closure cleanly with a finite POSIX timeout."""
+    with contextlib.suppress(Exception):
+        writer.close()
+        await asyncio.wait_for(writer.wait_closed(), timeout=timeout)

@@ -38,6 +38,7 @@ from quantumguard.crypto_core import (
     PROTOCOL_VERSION,
     RFC10024_SECP384_MLKEM1024_GROUP_ID,
     RFC10024_SECP384_MLKEM1024_SHARE_BYTES,
+    close_writer_bounded,
     generate_uuidv7,
 )
 
@@ -750,8 +751,7 @@ async def _send_raw_attack_frame(
             # Read ServerHello if any, then drop connection before ClientFinish (asymmetric abort)
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(reader.readexactly(9), timeout=timeout)
-            writer.close()
-            await writer.wait_closed()
+            await close_writer_bounded(writer, timeout=1.0)
             return False, "ABORTED_AT_COMMIT_BARRIER"
 
         resp_hdr = await asyncio.wait_for(reader.readexactly(9), timeout=timeout)
@@ -778,9 +778,7 @@ async def _send_raw_attack_frame(
     except (asyncio.IncompleteReadError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
         return False, "CONNECTION_REJECTED"
     finally:
-        with contextlib.suppress(Exception):
-            writer.close()
-            await writer.wait_closed()
+        await close_writer_bounded(writer, timeout=1.0)
 
 
 def _build_valid_template_hello_bin(

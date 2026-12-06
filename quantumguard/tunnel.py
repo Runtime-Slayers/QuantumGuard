@@ -36,6 +36,7 @@ from quantumguard.crypto_core import (
     MLDSA87_PK_BYTES,
     SimulatedLEOBB84Provider,
     WegmanCarterMAC,
+    close_writer_bounded,
     derive_hybrid_session_keys,
     responder_encapsulate_hybrid,
 )
@@ -337,9 +338,7 @@ class TunnelServer:
             _logger.warning("TunnelServer unexpected error while handling peer", exc_info=True)
             await self._abort(writer, "ERR_INTERNAL", "Internal protocol error")
         finally:
-            with contextlib.suppress(Exception):
-                writer.close()
-                await writer.wait_closed()
+            await close_writer_bounded(writer)
 
     async def _echo_loop(
         self,
@@ -416,9 +415,7 @@ class TunnelServer:
                 if not t.done():
                     t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            with contextlib.suppress(Exception):
-                up_writer.close()
-                await up_writer.wait_closed()
+            await close_writer_bounded(up_writer)
 
 
 class TunnelClient:
@@ -525,9 +522,7 @@ class TunnelClient:
             )
             return reader, writer, channel, telemetry
         except Exception:
-            with contextlib.suppress(Exception):
-                writer.close()
-                await writer.wait_closed()
+            await close_writer_bounded(writer)
             raise
 
     @staticmethod
@@ -569,9 +564,7 @@ async def run_local_proxy_bridge(
         try:
             t_reader, t_writer, channel, _ = await client.connect(peer_host, peer_port)
         except Exception:
-            with contextlib.suppress(Exception):
-                local_writer.close()
-                await local_writer.wait_closed()
+            await close_writer_bounded(local_writer)
             return
 
         async def _l2t() -> None:
@@ -599,11 +592,7 @@ async def run_local_proxy_bridge(
                 if not t.done():
                     t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            with contextlib.suppress(Exception):
-                t_writer.close()
-                await t_writer.wait_closed()
-            with contextlib.suppress(Exception):
-                local_writer.close()
-                await local_writer.wait_closed()
+            await close_writer_bounded(t_writer)
+            await close_writer_bounded(local_writer)
 
     return await asyncio.start_server(_on_local_conn, listen_host, listen_port)

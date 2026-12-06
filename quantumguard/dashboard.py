@@ -14,14 +14,14 @@ import secrets
 import tempfile
 import unicodedata
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 
 from quantumguard.cbom_scanner import audit_path, generate_cyclonedx_cbom
-from quantumguard.crypto_core import SimulatedLEOBB84Provider, verify_fips_sizes
+from quantumguard.crypto_core import SimulatedLEOBB84Provider, close_writer_bounded, verify_fips_sizes
 from quantumguard.guard import run_attack_suite_async
 from quantumguard.tunnel import TunnelClient, TunnelServer
 
@@ -70,38 +70,99 @@ def _attach_security_headers(response: Response) -> Response:
     return response
 
 
-@app.middleware("http")
-async def security_hardening_middleware(
-    request: Request,
-    call_next: Callable[[Request], Awaitable[Response]],
-) -> Response:
-    """Enforce raw HTTP request size limit and mandatory defensive response headers."""
-    cl_header = request.headers.get("content-length")
-    if cl_header is not None:
-        try:
-            cl_val = int(cl_header)
-        except ValueError:
-            return _attach_security_headers(
-                JSONResponse({"detail": "Invalid Content-Length header"}, status_code=400)
-            )
-        if cl_val < 0:
-            return _attach_security_headers(
-                JSONResponse({"detail": "Negative Content-Length header"}, status_code=400)
-            )
-        if cl_val > MAX_HTTP_BODY_BYTES:
-            return _attach_security_headers(
-                JSONResponse({"detail": "Request payload exceeds 256 KiB limit"}, status_code=413)
-            )
+class SecurityHardeningASGIMiddleware:
+    """Pure ASGI middleware enforcing 256 KiB raw HTTP body limits and defensive headers."""
 
-    if request.method in {"POST", "PUT", "PATCH"}:
-        raw_body = await request.body()
-        if len(raw_body) > MAX_HTTP_BODY_BYTES:
-            return _attach_security_headers(
-                JSONResponse({"detail": "Request payload exceeds 256 KiB limit"}, status_code=413)
-            )
+    _SECURITY_HEADER_PAIRS: tuple[tuple[bytes, bytes], ...] = (
+        (b"x-content-type-options", b"nosniff"),
+        (b"x-frame-options", b"DENY"),
+        (b"referrer-policy", b"no-referrer"),
+        (b"cache-control", b"no-store"),
+        (
+            b"content-security-policy",
+            (
+                b"default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                b"style-src 'self' 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"
+            ),
+        ),
+    )
 
-    response = await call_next(request)
-    return _attach_security_headers(response)
+    def __init__(self, asgi_app: Any) -> None:
+        self.asgi_app = asgi_app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.asgi_app(scope, receive, send)
+            return
+
+        async def _send_json_error(status: int, detail: str) -> None:
+            resp = _attach_security_headers(JSONResponse({"detail": detail}, status_code=status))
+            await resp(scope, receive, send)
+
+        raw_headers = scope.get("headers") or []
+        cl_header: str | None = None
+        for hk, hv in raw_headers:
+            if hk.lower() == b"content-length":
+                cl_header = hv.decode("latin-1")
+                break
+        if cl_header is not None:
+            try:
+                cl_val = int(cl_header)
+            except ValueError:
+                await _send_json_error(400, "Invalid Content-Length header")
+                return
+            if cl_val < 0:
+                await _send_json_error(400, "Negative Content-Length header")
+                return
+            if cl_val > MAX_HTTP_BODY_BYTES:
+                await _send_json_error(413, "Request payload exceeds 256 KiB limit")
+                return
+
+        app_receive = receive
+        if scope.get("method") in {"POST", "PUT", "PATCH"}:
+            chunks: list[bytes] = []
+            total_len = 0
+            while True:
+                msg = await receive()
+                if msg["type"] == "http.disconnect":
+                    await _send_json_error(400, "Client disconnected while reading request body")
+                    return
+                if msg["type"] == "http.request":
+                    chunk = msg.get("body", b"")
+                    total_len += len(chunk)
+                    if total_len > MAX_HTTP_BODY_BYTES:
+                        await _send_json_error(413, "Request payload exceeds 256 KiB limit")
+                        return
+                    if chunk:
+                        chunks.append(chunk)
+                    if not msg.get("more_body", False):
+                        break
+            cached_body = b"".join(chunks)
+            body_sent = False
+
+            async def _replay_receive() -> dict[str, Any]:
+                nonlocal body_sent
+                if not body_sent:
+                    body_sent = True
+                    return {"type": "http.request", "body": cached_body, "more_body": False}
+                return await receive()
+
+            app_receive = _replay_receive
+
+        async def _send_with_headers(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers") or [])
+                existing = {k.lower() for k, _ in headers}
+                for hk, hv in self._SECURITY_HEADER_PAIRS:
+                    if hk not in existing:
+                        headers.append((hk, hv))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.asgi_app(scope, app_receive, _send_with_headers)
+
+
+app.add_middleware(SecurityHardeningASGIMiddleware)
 
 
 class HandshakeRequest(BaseModel):
@@ -310,8 +371,7 @@ async def api_handshake(req: HandshakeRequest) -> dict[str, Any]:
             echoed = await client.recv_encrypted(reader, channel)
             epoch_after = await client.ratchet(reader, writer, channel)
         finally:
-            writer.close()
-            await writer.wait_closed()
+            await close_writer_bounded(writer)
         return {
             "echo_verified": echoed == raw,
             "ratchet_epoch_verified": epoch_after == 1,

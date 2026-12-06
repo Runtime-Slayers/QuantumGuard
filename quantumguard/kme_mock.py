@@ -19,14 +19,13 @@ import secrets
 import threading
 import time
 import uuid
-from typing import Annotated, Any, Awaitable, Callable
+from typing import Annotated, Any
 
-from fastapi import Body, FastAPI, HTTPException, Request, Response
-from fastapi.responses import JSONResponse
+from fastapi import Body, FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from quantumguard.crypto_core import compute_leo_decoy_bb84_telemetry, generate_uuidv7
-from quantumguard.dashboard import MAX_HTTP_BODY_BYTES, _attach_security_headers
+from quantumguard.dashboard import SecurityHardeningASGIMiddleware
 
 _SAE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
@@ -187,37 +186,7 @@ def create_kme_app(
         elevation_deg=elevation_deg,
     )
 
-    @kme_app.middleware("http")
-    async def kme_security_middleware(
-        request: Request,
-        call_next: Callable[[Request], Awaitable[Response]],
-    ) -> Response:
-        cl_header = request.headers.get("content-length")
-        if cl_header is not None:
-            try:
-                cl_val = int(cl_header)
-            except ValueError:
-                return _attach_security_headers(
-                    JSONResponse({"detail": "Invalid Content-Length header"}, status_code=400)
-                )
-            if cl_val < 0:
-                return _attach_security_headers(
-                    JSONResponse({"detail": "Negative Content-Length header"}, status_code=400)
-                )
-            if cl_val > MAX_HTTP_BODY_BYTES:
-                return _attach_security_headers(
-                    JSONResponse({"detail": "Request payload exceeds 256 KiB limit"}, status_code=413)
-                )
-
-        if request.method in {"POST", "PUT", "PATCH"}:
-            raw_body = await request.body()
-            if len(raw_body) > MAX_HTTP_BODY_BYTES:
-                return _attach_security_headers(
-                    JSONResponse({"detail": "Request payload exceeds 256 KiB limit"}, status_code=413)
-                )
-
-        response = await call_next(request)
-        return _attach_security_headers(response)
+    kme_app.add_middleware(SecurityHardeningASGIMiddleware)
 
     @kme_app.get(
         "/api/v1/keys/{slave_sae_id}/status",
