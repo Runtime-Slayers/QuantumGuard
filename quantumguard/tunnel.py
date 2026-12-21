@@ -249,11 +249,21 @@ class TunnelServer:
             cli_share = ch.hybrid_share
             cli_pk_bytes = ch.client_mldsa_pk
 
-            # 2. Fetch ETSI 014 QKD key matching client's key_ID
-            qkd_key = self.key_provider.get_key_with_ids(
-                slave_sae_id=self.identity.peer_id,
-                key_id=qkd_key_id,
-            )
+            # 2. Fetch ETSI 014 QKD key only when hybrid QKD suite is negotiated
+            if suite_id == CNSA2_SUITE_HYBRID_QKD:
+                qkd_key = self.key_provider.get_key_with_ids(
+                    slave_sae_id=self.identity.peer_id,
+                    key_id=qkd_key_id,
+                )
+                qkd_key_id = qkd_key.key_id
+                qkd_key_bytes = qkd_key.key_bytes
+                qkd_qber = qkd_key.qber
+                qkd_loss_db = qkd_key.channel_loss_db
+            else:
+                qkd_key_id = ""
+                qkd_key_bytes = b""
+                qkd_qber = 0.0
+                qkd_loss_db = 0.0
 
             # 3. Encapsulate RFC 10024 SecP384r1MLKEM1024
             srv_share, k_p384, k_mlkem = responder_encapsulate_hybrid(cli_share)
@@ -263,9 +273,9 @@ class TunnelServer:
                 ch_raw_bytes=ch_bytes,
                 suite_id=suite_id,
                 hybrid_share=srv_share,
-                qkd_key_id=qkd_key.key_id,
-                qkd_qber=qkd_key.qber,
-                qkd_channel_loss_db=qkd_key.channel_loss_db,
+                qkd_key_id=qkd_key_id,
+                qkd_qber=qkd_qber,
+                qkd_channel_loss_db=qkd_loss_db,
                 client_nonce=ch.client_nonce,
             )
             await _write_frame(writer, FT_SERVER_HELLO, sh_bytes)
@@ -277,10 +287,10 @@ class TunnelServer:
             mat = derive_hybrid_session_keys(
                 k_p384=k_p384,
                 k_mlkem1024=k_mlkem,
-                k_qkd=qkd_key.key_bytes,
+                k_qkd=qkd_key_bytes,
                 transcript_bytes=full_transcript,
                 suite_id=suite_id,
-                qkd_key_id=qkd_key.key_id,
+                qkd_key_id=qkd_key_id,
             )
 
             # 5. Receive & verify compact binary CLIENT_FINISH (Mitigates asymmetric abort)
@@ -316,9 +326,9 @@ class TunnelServer:
                 handshake_ms=round(elapsed_ms, 3),
                 wire_bytes_total=wire_bytes,
                 suite_id=suite_id,
-                qkd_key_id=qkd_key.key_id,
-                qkd_qber=qkd_key.qber,
-                qkd_channel_loss_db=qkd_key.channel_loss_db,
+                qkd_key_id=qkd_key_id,
+                qkd_qber=qkd_qber,
+                qkd_channel_loss_db=qkd_loss_db,
                 session_fingerprint=mat.session_fingerprint,
                 client_pk_fingerprint=hashlib.sha384(cli_pk_bytes).hexdigest()[:24],
                 server_pk_fingerprint=self.identity.fingerprint(),
@@ -446,13 +456,23 @@ class TunnelClient:
         reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout)
         _enable_tcp_nodelay(writer)
         try:
-            qkd_key = self.key_provider.get_key(slave_sae_id=target_sae_id, size_bits=256)
+            if self.suite_id == CNSA2_SUITE_HYBRID_QKD:
+                qkd_key = self.key_provider.get_key(slave_sae_id=target_sae_id, size_bits=256)
+                qkd_key_id = qkd_key.key_id
+                qkd_key_bytes = qkd_key.key_bytes
+                qkd_qber = qkd_key.qber
+                qkd_loss_db = qkd_key.channel_loss_db
+            else:
+                qkd_key_id = ""
+                qkd_key_bytes = b""
+                qkd_qber = 0.0
+                qkd_loss_db = 0.0
             eph = HybridEphemeralInitiator.generate()
             ch_bytes, ch_decoded = encode_client_hello_bin(
                 identity=self.identity,
                 suite_id=self.suite_id,
                 hybrid_share=eph.client_share,
-                qkd_key_id=qkd_key.key_id,
+                qkd_key_id=qkd_key_id,
             )
             await _write_frame(writer, FT_CLIENT_HELLO, ch_bytes)
             wire_bytes += FRAME_HEADER_BYTES + len(ch_bytes)
@@ -475,10 +495,10 @@ class TunnelClient:
             mat = derive_hybrid_session_keys(
                 k_p384=k_p384,
                 k_mlkem1024=k_mlkem,
-                k_qkd=qkd_key.key_bytes,
+                k_qkd=qkd_key_bytes,
                 transcript_bytes=full_transcript,
                 suite_id=self.suite_id,
-                qkd_key_id=qkd_key.key_id,
+                qkd_key_id=qkd_key_id,
             )
 
             wc = WegmanCarterMAC(mat.mac_key)
@@ -512,9 +532,9 @@ class TunnelClient:
                 handshake_ms=round(elapsed_ms, 3),
                 wire_bytes_total=wire_bytes,
                 suite_id=self.suite_id,
-                qkd_key_id=qkd_key.key_id,
-                qkd_qber=qkd_key.qber,
-                qkd_channel_loss_db=qkd_key.channel_loss_db,
+                qkd_key_id=qkd_key_id,
+                qkd_qber=qkd_qber,
+                qkd_channel_loss_db=qkd_loss_db,
                 session_fingerprint=mat.session_fingerprint,
                 client_pk_fingerprint=self.identity.fingerprint(),
                 server_pk_fingerprint=hashlib.sha384(srv_pk_bytes).hexdigest()[:24],

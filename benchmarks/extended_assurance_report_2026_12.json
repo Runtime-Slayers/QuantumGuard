@@ -1,0 +1,453 @@
+{
+  "suite_name": "QuantumGuard Extended Adversarial Assurance Suite v0.2.1",
+  "elapsed_sec": 125.47,
+  "environment": {
+    "timestamp_utc": "2026-12-21T04:26:16.796274+00:00",
+    "platform": "Windows 11 (AMD64)",
+    "python_version": "3.13.3",
+    "stdlib_openssl": "OpenSSL 3.0.16 11 Feb 2025",
+    "cryptography_version": "50.0.0",
+    "cryptography_openssl": "OpenSSL 4.0.1 9 Jun 2026",
+    "slhdsa_available_any": false,
+    "slhdsa_probe": {
+      "cryptography.hazmat.primitives.asymmetric.slhdsa": false,
+      "pqcrypto": false,
+      "oqs": false,
+      "pyspx": false,
+      "sphincs": false
+    },
+    "tamarin_prover_path": null,
+    "nvidia_api_key_set_in_env": false
+  },
+  "suite_a_sidechannel": {
+    "standard": "TEC 91011:2026 (Section 5) / dudect Welch t-test",
+    "samples_per_class": 10000,
+    "warmup_samples": 1000,
+    "threshold_abs_t": 4.5,
+    "all_paths_passed": false,
+    "passed_count": 5,
+    "total_paths": 6,
+    "results": [
+      {
+        "operation": "mlkem1024_decaps_valid_vs_1bit_flip",
+        "description": "OpenSSL 4 FIPS 203 ML-KEM-1024 decapsulate (valid vs rotating 1-bit flip implicit reject)",
+        "n_per_class": 10000,
+        "cropped_n0": 9194,
+        "cropped_n1": 9224,
+        "welch_t_abs": 0.4427,
+        "welch_t_raw_abs": 1.1747,
+        "df_welch": 18415.7,
+        "p_value": 0.658,
+        "mean_us_c0": 102.249,
+        "mean_us_c1": 102.411,
+        "p99_us_c0": 129.5,
+        "p99_us_c1": 129.5,
+        "threshold": 4.5,
+        "verdict": "PASS",
+        "diagnosis": "Constant-time within |t| < 4.5 gate"
+      },
+      {
+        "operation": "secp384r1_mlkem1024_hybrid_complete",
+        "description": "HybridEphemeralInitiator.complete (valid 1665B share vs 1-bit flipped ML-KEM-1024 CT)",
+        "n_per_class": 10000,
+        "cropped_n0": 8994,
+        "cropped_n1": 9007,
+        "welch_t_abs": 0.3962,
+        "welch_t_raw_abs": 0.7251,
+        "df_welch": 17990.1,
+        "p_value": 0.69197,
+        "mean_us_c0": 1530.32,
+        "mean_us_c1": 1528.505,
+        "p99_us_c0": 2426.156,
+        "p99_us_c1": 2423.792,
+        "threshold": 4.5,
+        "verdict": "PASS",
+        "diagnosis": "Constant-time within |t| < 4.5 gate"
+      },
+      {
+        "operation": "mldsa87_sign_fixed_4kb",
+        "description": "OpenSSL 4 FIPS 204 ML-DSA-87 sign (fixed 4 KB zeros vs random 4 KB payload)",
+        "n_per_class": 10000,
+        "cropped_n0": 8948,
+        "cropped_n1": 9053,
+        "welch_t_abs": 0.1353,
+        "welch_t_raw_abs": 0.1257,
+        "df_welch": 17995.1,
+        "p_value": 0.89238,
+        "mean_us_c0": 1661.538,
+        "mean_us_c1": 1659.814,
+        "p99_us_c0": 4083.404,
+        "p99_us_c1": 4046.936,
+        "threshold": 4.5,
+        "verdict": "PASS",
+        "diagnosis": "Constant-time within |t| < 4.5 gate"
+      },
+      {
+        "operation": "mldsa87_sign_varlen_64b_16kb",
+        "description": "OpenSSL 4 FIPS 204 ML-DSA-87 sign (fixed 64 B vs randomized 64 B..16 KB lengths)",
+        "n_per_class": 10000,
+        "cropped_n0": 8816,
+        "cropped_n1": 9185,
+        "welch_t_abs": 1.2215,
+        "welch_t_raw_abs": 0.2351,
+        "df_welch": 17944.8,
+        "p_value": 0.2219,
+        "mean_us_c0": 1660.491,
+        "mean_us_c1": 1644.956,
+        "p99_us_c0": 4108.305,
+        "p99_us_c1": 4061.828,
+        "threshold": 4.5,
+        "verdict": "PASS",
+        "diagnosis": "Constant-time within |t| < 4.5 gate"
+      },
+      {
+        "operation": "aes256gcm_verify_valid_vs_tag_byte0",
+        "description": "AES-256-GCM decrypt+verify (valid vs tag byte-0 flipped, Python InvalidTag exception path)",
+        "n_per_class": 10000,
+        "cropped_n0": 8971,
+        "cropped_n1": 9045,
+        "welch_t_abs": 43.0057,
+        "welch_t_raw_abs": 45.3063,
+        "df_welch": 14740.0,
+        "p_value": 0.0,
+        "mean_us_c0": 2.863,
+        "mean_us_c1": 3.493,
+        "p99_us_c0": 4.0,
+        "p99_us_c1": 5.0,
+        "threshold": 4.5,
+        "verdict": "FAIL",
+        "diagnosis": "Python/cryptography raises InvalidTag exception on failure (heap alloc + traceback), creating an expected API-level timing delta vs returning bytes on success. Verify OpenSSL GHASH tag compare via byte0 vs last-byte below."
+      },
+      {
+        "operation": "aes256gcm_verify_tag_byte0_vs_last",
+        "description": "AES-256-GCM invalid tag byte-0 flip vs last-byte (byte-15) flip (both raise InvalidTag)",
+        "n_per_class": 10000,
+        "cropped_n0": 9431,
+        "cropped_n1": 9418,
+        "welch_t_abs": 0.2561,
+        "welch_t_raw_abs": 0.5958,
+        "df_welch": 18847.0,
+        "p_value": 0.79789,
+        "mean_us_c0": 3.637,
+        "mean_us_c1": 3.641,
+        "p99_us_c0": 4.6,
+        "p99_us_c1": 4.6,
+        "threshold": 4.5,
+        "verdict": "PASS",
+        "diagnosis": "Constant-time within |t| < 4.5 gate"
+      }
+    ]
+  },
+  "suite_b_adversarial_network": {
+    "all_passed": true,
+    "matrix": [
+      {
+        "attack_class": "downgrade_rsa2048",
+        "trials": 50,
+        "rejected": 50,
+        "bypassed": 0,
+        "rejection_rate_pct": 100.0,
+        "verdict": "PASS"
+      },
+      {
+        "attack_class": "downgrade_x25519_only",
+        "trials": 50,
+        "rejected": 50,
+        "bypassed": 0,
+        "rejection_rate_pct": 100.0,
+        "verdict": "PASS"
+      },
+      {
+        "attack_class": "downgrade_mlkem512",
+        "trials": 50,
+        "rejected": 50,
+        "bypassed": 0,
+        "rejection_rate_pct": 100.0,
+        "verdict": "PASS"
+      },
+      {
+        "attack_class": "boundary_len_0_1664_1665_1666_65536",
+        "trials": 50,
+        "rejected": 50,
+        "bypassed": 0,
+        "rejection_rate_pct": 100.0,
+        "verdict": "PASS"
+      },
+      {
+        "attack_class": "replayed_handshake_nonces",
+        "trials": 50,
+        "rejected": 50,
+        "bypassed": 0,
+        "rejection_rate_pct": 100.0,
+        "verdict": "PASS"
+      },
+      {
+        "attack_class": "bitflipped_mlkem1024_ct_implicit_reject",
+        "trials": 50,
+        "rejected": 50,
+        "bypassed": 0,
+        "rejection_rate_pct": 100.0,
+        "verdict": "PASS"
+      },
+      {
+        "attack_class": "dup_seq_out_of_order_wrong_epoch",
+        "trials": 50,
+        "rejected": 50,
+        "bypassed": 0,
+        "rejection_rate_pct": 100.0,
+        "verdict": "PASS"
+      },
+      {
+        "attack_class": "cross_session_transcript_splicing",
+        "trials": 50,
+        "rejected": 50,
+        "bypassed": 0,
+        "rejection_rate_pct": 100.0,
+        "verdict": "PASS"
+      },
+      {
+        "attack_class": "concurrent_slowloris_asymmetric_abort_60",
+        "trials": 60,
+        "rejected": 60,
+        "bypassed": 0,
+        "rejection_rate_pct": 100.0,
+        "flood_duration_ms": 300.47,
+        "tasks_before": 2,
+        "tasks_after": 2,
+        "post_flood_healthcheck_ok": true,
+        "verdict": "PASS"
+      }
+    ]
+  },
+  "suite_c_cbom_and_agility": {
+    "cbom_tool_version_field": "0.2.0",
+    "cyclonedx_spec_version": "1.6",
+    "vuln_fixture_violation_count": 9,
+    "vuln_fixture_flagged_algorithms": [
+      "EC-ec.SECP256R1()",
+      "ML-DSA-44/65",
+      "ML-KEM-512",
+      "ML-KEM-768",
+      "RSA-2048",
+      "SHA-1",
+      "X25519",
+      "ssl.PROTOCOL_TLSv1_2"
+    ],
+    "mlkem512_flagged": true,
+    "hybrid_fixture_status": "PASS",
+    "hybrid_fixture_assets": [
+      "AES-256-GCM",
+      "ECDH-P384",
+      "ML-DSA-87",
+      "ML-KEM-1024",
+      "SHA-384/512"
+    ],
+    "self_audit_status": "PASS",
+    "self_audit_violations": 0,
+    "self_audit_scanned_files": 10,
+    "hotswap_trials": 50,
+    "hotswap_mean_ms": 14.378,
+    "hotswap_p99_ms": 18.93,
+    "pqc_only_tunnel_fallback_ok": true,
+    "pqc_only_tunnel_fallback_detail": "OK",
+    "slhdsa_fips205_status": "NOT_EXPOSED_IN_WHEEL (cryptography 50.0.0 / OpenSSL 4.0.1 Python wheel lacks slhdsa module; structured policy fallback required)",
+    "slhdsa_probe": {
+      "cryptography.hazmat.primitives.asymmetric.slhdsa": false,
+      "pqcrypto": false,
+      "oqs": false,
+      "pyspx": false,
+      "sphincs": false
+    }
+  },
+  "suite_d_fire_control_and_satqkd": {
+    "trials": 500,
+    "warmup": 50,
+    "handshake": {
+      "mean_ms": 15.6887,
+      "p95_ms": 23.562,
+      "p99_ms": 32.1651,
+      "max_ms": 43.6972,
+      "wire_bytes_mean": 18154.0
+    },
+    "steady_state_echo": {
+      "256B": {
+        "payload_bytes": 256,
+        "trials": 500,
+        "mean_ms": 0.3586,
+        "p95_ms": 0.6322,
+        "p99_ms": 0.6999,
+        "max_ms": 0.7384,
+        "one_way_est_p99_ms": 0.3499,
+        "packets_per_sec": 2780.5,
+        "echo_throughput_mb_s": 1.36,
+        "fire_control_1ms_p99_pass": true
+      },
+      "1KB": {
+        "payload_bytes": 1024,
+        "trials": 500,
+        "mean_ms": 0.29,
+        "p95_ms": 0.4988,
+        "p99_ms": 0.5855,
+        "max_ms": 0.646,
+        "one_way_est_p99_ms": 0.2928,
+        "packets_per_sec": 3437.9,
+        "echo_throughput_mb_s": 6.71,
+        "fire_control_1ms_p99_pass": true
+      },
+      "4KB": {
+        "payload_bytes": 4096,
+        "trials": 500,
+        "mean_ms": 0.2866,
+        "p95_ms": 0.4374,
+        "p99_ms": 0.5631,
+        "max_ms": 0.8311,
+        "one_way_est_p99_ms": 0.2816,
+        "packets_per_sec": 3479.4,
+        "echo_throughput_mb_s": 27.18,
+        "fire_control_1ms_p99_pass": true
+      }
+    },
+    "bulk_16mb_echo_mb_s": 60.5,
+    "satqkd_qber_sweep_1_to_11pct": [
+      {
+        "qber_pct": 1,
+        "skr_fraction_f116": 0.8255,
+        "qkd_safe": true,
+        "bb144_blind_block_ler": 0.0,
+        "bb144_heralded90_block_ler": 0.0,
+        "bb144_heralded90_per_qubit_ler": 0.0,
+        "blind_decode_ms": 22.543,
+        "heralded_decode_ms": 25.755
+      },
+      {
+        "qber_pct": 2,
+        "skr_fraction_f116": 0.6945,
+        "qkd_safe": true,
+        "bb144_blind_block_ler": 0.005,
+        "bb144_heralded90_block_ler": 0.0,
+        "bb144_heralded90_per_qubit_ler": 0.0,
+        "blind_decode_ms": 28.936,
+        "heralded_decode_ms": 24.281
+      },
+      {
+        "qber_pct": 3,
+        "skr_fraction_f116": 0.5801,
+        "qkd_safe": true,
+        "bb144_blind_block_ler": 0.02,
+        "bb144_heralded90_block_ler": 0.0,
+        "bb144_heralded90_per_qubit_ler": 0.0,
+        "blind_decode_ms": 33.635,
+        "heralded_decode_ms": 24.85
+      },
+      {
+        "qber_pct": 4,
+        "skr_fraction_f116": 0.4766,
+        "qkd_safe": true,
+        "bb144_blind_block_ler": 0.04,
+        "bb144_heralded90_block_ler": 0.0,
+        "bb144_heralded90_per_qubit_ler": 0.0,
+        "blind_decode_ms": 46.644,
+        "heralded_decode_ms": 26.741
+      },
+      {
+        "qber_pct": 5,
+        "skr_fraction_f116": 0.3814,
+        "qkd_safe": true,
+        "bb144_blind_block_ler": 0.1,
+        "bb144_heralded90_block_ler": 0.005,
+        "bb144_heralded90_per_qubit_ler": 0.0004,
+        "blind_decode_ms": 60.196,
+        "heralded_decode_ms": 31.055
+      },
+      {
+        "qber_pct": 6,
+        "skr_fraction_f116": 0.2927,
+        "qkd_safe": true,
+        "bb144_blind_block_ler": 0.18,
+        "bb144_heralded90_block_ler": 0.0,
+        "bb144_heralded90_per_qubit_ler": 0.0,
+        "blind_decode_ms": 75.328,
+        "heralded_decode_ms": 33.589
+      },
+      {
+        "qber_pct": 7,
+        "skr_fraction_f116": 0.2096,
+        "qkd_safe": true,
+        "bb144_blind_block_ler": 0.285,
+        "bb144_heralded90_block_ler": 0.01,
+        "bb144_heralded90_per_qubit_ler": 0.0008,
+        "blind_decode_ms": 126.053,
+        "heralded_decode_ms": 50.309
+      },
+      {
+        "qber_pct": 8,
+        "skr_fraction_f116": 0.1313,
+        "qkd_safe": true,
+        "bb144_blind_block_ler": 0.44,
+        "bb144_heralded90_block_ler": 0.005,
+        "bb144_heralded90_per_qubit_ler": 0.0004,
+        "blind_decode_ms": 206.881,
+        "heralded_decode_ms": 25.432
+      },
+      {
+        "qber_pct": 9,
+        "skr_fraction_f116": 0.0572,
+        "qkd_safe": true,
+        "bb144_blind_block_ler": 0.585,
+        "bb144_heralded90_block_ler": 0.0,
+        "bb144_heralded90_per_qubit_ler": 0.0,
+        "blind_decode_ms": 163.732,
+        "heralded_decode_ms": 47.161
+      },
+      {
+        "qber_pct": 10,
+        "skr_fraction_f116": 0.0,
+        "qkd_safe": false,
+        "bb144_blind_block_ler": 0.66,
+        "bb144_heralded90_block_ler": 0.005,
+        "bb144_heralded90_per_qubit_ler": 0.0004,
+        "blind_decode_ms": 322.737,
+        "heralded_decode_ms": 63.251
+      },
+      {
+        "qber_pct": 11,
+        "skr_fraction_f116": 0.0,
+        "qkd_safe": false,
+        "bb144_blind_block_ler": 0.815,
+        "bb144_heralded90_block_ler": 0.0,
+        "bb144_heralded90_per_qubit_ler": 0.0,
+        "blind_decode_ms": 463.469,
+        "heralded_decode_ms": 61.822
+      }
+    ],
+    "kme_outage_fail_clean": true,
+    "kme_outage_detect_ms": 764.17,
+    "low_elev_5deg_telemetry": {
+      "loss_db": 51.35,
+      "qber": 0.06433,
+      "skr_bps": 128.08,
+      "provider_qber_threshold_enforced": true
+    }
+  },
+  "suite_e_formal_and_kat": {
+    "manifest_files_checked": 7,
+    "manifest_mismatches": [],
+    "vector_counts_by_file": {
+      "aes_gcm_test.json": 316,
+      "ecdh_secp384r1_test.json": 1047,
+      "hkdf_sha384_test.json": 83,
+      "nist_fips203_mlkem1024_encapdecap.json": 55,
+      "nist_fips203_mlkem1024_keygen.json": 25,
+      "nist_fips204_mldsa87_keygen.json": 25,
+      "nist_fips204_mldsa87_sigver.json": 60
+    },
+    "tamarin_status": "tamarin-prover not installed locally (verified via GitHub Actions CI)",
+    "spthy_lemmas_present": [
+      "executable",
+      "session_key_secrecy",
+      "mutual_authentication",
+      "commit_barrier_consistency"
+    ],
+    "all_passed": true
+  }
+}

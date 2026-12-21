@@ -16,8 +16,14 @@ import re
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from importlib.metadata import PackageNotFoundError, version as _pkg_version
 from pathlib import Path
 from typing import Any
+
+try:
+    _QG_VERSION = _pkg_version("quantumguard-cnsa2")
+except PackageNotFoundError:
+    _QG_VERSION = "0.2.0"
 
 SCAN_EXTENSIONS: frozenset[str] = frozenset(
     {".py", ".c", ".cpp", ".h", ".js", ".ts", ".yml", ".yaml", ".conf"}
@@ -184,6 +190,21 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
                 5,
                 "CNSA 2.0 compliant (FIPS 203 Category 5).",
                 "QG-PQC-001",
+            )
+        elif (
+            "MLKEM512" in raw_chain
+            or "ml_kem_512" in resolved.lower()
+            or "kyber512" in resolved.lower()
+        ):
+            self._add(
+                lineno,
+                "ML-KEM-512",
+                "kem",
+                "HIGH",
+                False,
+                1,
+                "ML-KEM-512 (NIST Level 1) is below the CNSA 2.0 / CIRG floor; upgrade to ML-KEM-1024.",
+                "QG-CNSA-001",
             )
         elif "MLKEM768PrivateKey.generate" in resolved or "MLKEM768" in raw_chain:
             self._add(
@@ -423,6 +444,17 @@ _NON_PY_RULES: tuple[_RegexRule, ...] = (
         extensions=frozenset({".c", ".cpp", ".h", ".js", ".ts", ".conf", ".yml", ".yaml"}),
     ),
     _RegexRule(
+        rule_id="QG-EXT-SUBPQC",
+        pattern=re.compile(r"\b(ML-?KEM-?(?:512|768)|ml_kem_(?:512|768)|kyber(?:512|768)|ML-?DSA-?(?:44|65))\b", re.IGNORECASE),
+        algorithm="Sub-CNSA-PQC (ML-KEM-512/768 or ML-DSA-44/65)",
+        primitive="kem/signature",
+        severity="HIGH",
+        compliant=False,
+        nist_level=1,
+        remediation="Upgrade sub-CNSA-2.0 PQC parameters to ML-KEM-1024 (FIPS 203) / ML-DSA-87 (FIPS 204).",
+        extensions=frozenset({".c", ".cpp", ".h", ".js", ".ts", "Dockerfile", ".yml", ".yaml", ".conf"}),
+    ),
+    _RegexRule(
         rule_id="QG-EXT-WEAKHASH",
         pattern=re.compile(r"\b(EVP_md5|EVP_sha1|createHash\(\s*['\"](?:md5|sha1)['\"]|DES-EDE3|3DES)\b", re.IGNORECASE),
         algorithm="MD5/SHA-1/3DES",
@@ -553,7 +585,7 @@ def generate_cyclonedx_cbom(report: CBOMReport) -> dict[str, Any]:
         "version": 1,
         "metadata": {
             "timestamp": datetime.now(timezone.utc).isoformat(),
-            "tools": [{"vendor": "Runtime-Slayers", "name": "quantumguard", "version": "0.1.0"}],
+            "tools": [{"vendor": "Runtime-Slayers", "name": "quantumguard", "version": _QG_VERSION}],
             "component": {"type": "application", "name": Path(report.target_path).name},
         },
         "quantumguard_policy_verdict": {
