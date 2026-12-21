@@ -8,7 +8,7 @@
 # Designed for a read-only root filesystem: nothing is written outside /tmp.
 #   docker run --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev -p 8080:8080 quantumguard-pqc-demo
 
-FROM python:3.13-slim
+FROM python:3.13-slim@sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534
 
 LABEL org.opencontainers.image.title="quantumguard-pqc-demo" \
       org.opencontainers.image.description="Demo server for the quantumguard-cnsa2 post-quantum library" \
@@ -36,7 +36,7 @@ WORKDIR /app
 # quantumguard-cnsa2 distribution, then strip build leftovers.
 COPY . /app
 
-RUN pip install --no-cache-dir . "uvicorn>=0.30,<1.0" \
+RUN pip install --no-cache-dir . "uvicorn==0.47.0" \
     && find /app -type d \( -name '__pycache__' -o -name '.pytest_cache' -o -name '.mypy_cache' \) -prune -exec rm -rf {} + 2>/dev/null || true
 
 USER appuser

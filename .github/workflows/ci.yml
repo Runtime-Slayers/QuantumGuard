@@ -27,8 +27,7 @@ jobs:
 
       - name: Install package with dev and benchmark extras
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev,bench]"
+          pip install --no-cache-dir -e ".[dev,bench]"
 
       - name: Run full pytest suite
         env:
@@ -78,3 +77,25 @@ jobs:
       - name: Prove QuantumGuard Handshake Security Lemmas
         run: |
           tamarin-prover --prove formal/quantumguard_handshake.spthy
+
+  fuzz-hypothesis:
+    name: Property-Based Fuzz Smoke (Hypothesis + Wire Parser)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.13"
+
+      - name: Install pinned fuzzing dependencies
+        run: |
+          pip install --no-cache-dir -e ".[dev]" "hypothesis==6.170.28" "pytest==9.1.1"
+
+      - name: Run Hypothesis property fuzzing on crypto_core, guard & tunnel
+        run: |
+          python -m pytest tests/test_security_fuzz.py -v --timeout=120
