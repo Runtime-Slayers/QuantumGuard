@@ -646,8 +646,11 @@ def responder_encapsulate_hybrid(client_share: bytes) -> tuple[bytes, bytes, byt
     if hmac.compare_digest(k_p384, b"\x00" * len(k_p384)):
         raise CryptoEngineError("Rejected all-zero P-384 ECDH shared secret")
 
-    cli_kem_pub = mlkem.MLKEM1024PublicKey.from_public_bytes(cli_ek_bytes)
-    k_mlkem, kem_ct = cli_kem_pub.encapsulate()
+    try:
+        cli_kem_pub = mlkem.MLKEM1024PublicKey.from_public_bytes(cli_ek_bytes)
+        k_mlkem, kem_ct = cli_kem_pub.encapsulate()
+    except ValueError as exc:
+        raise CryptoEngineError(f"Invalid ML-KEM-1024 encapsulation key: {exc}") from exc
 
     server_share = srv_ec_bytes + kem_ct
     if len(server_share) != RFC10024_SECP384_MLKEM1024_SHARE_BYTES:
