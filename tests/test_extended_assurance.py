@@ -26,8 +26,11 @@ from benchmarks.extended_assurance_bench import (
 )
 from quantumguard.crypto_core import (
     CryptoEngineError,
+    HybridEphemeralInitiator,
+    P384_POINT_BYTES,
     SimulatedLEOBB84Provider,
     compute_leo_decoy_bb84_telemetry,
+    responder_encapsulate_hybrid,
 )
 
 
@@ -108,3 +111,13 @@ def test_suite_e_formal_and_kat_manifest() -> None:
     assert res["manifest_files_checked"] == 7
     assert res["manifest_mismatches"] == []
     assert len(res["spthy_lemmas_present"]) == 4
+
+
+def test_corrupted_mlkem1024_ek_raises_crypto_engine_error() -> None:
+    """Corrupted 1,568 B ML-KEM-1024 EK (coeff >= q=3329) wraps ValueError cleanly."""
+    eph = HybridEphemeralInitiator.generate()
+    bad_share = bytearray(eph.client_share)
+    # Overwrite ML-KEM-1024 EK bytes with 0xFF so encoded 12-bit coefficients exceed q=3329
+    bad_share[P384_POINT_BYTES:] = b"\xff" * (len(bad_share) - P384_POINT_BYTES)
+    with pytest.raises(CryptoEngineError, match="Invalid ML-KEM-1024 encapsulation key"):
+        responder_encapsulate_hybrid(bytes(bad_share))

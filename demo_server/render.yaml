@@ -1,0 +1,28 @@
+# Render Blueprint - one-click deploy of the QuantumGuard CNSA2 PQC demo.
+# Import the repository and Render reads this file from demo_server/render.yaml.
+#
+# Free tier notes: the web service sleeps after 15 minutes of inactivity and
+# cold-starts on the next request; the /health probe below warms it up.
+
+services:
+  - type: web
+    name: quantumguard-pqc-demo
+    runtime: docker
+    region: oregon
+    plan: free
+
+    # This manifest lives in demo_server/, so the Dockerfile is addressed from
+    # the repo root while the build context ("..") is the repo root itself -
+    # required because the image runs `pip install .` against the whole project.
+    dockerfilePath: demo_server/Dockerfile
+    dockerContext: ..
+
+    healthCheckPath: /health
+    healthCheckGracePeriodSeconds: 60
+    autoDeploy: true
+
+    envVars:
+      - key: TMPDIR
+        value: /tmp
+      - key: PYTHONUNBUFFERED
+        value: "1"
