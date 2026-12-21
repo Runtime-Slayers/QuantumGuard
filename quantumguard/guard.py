@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Runtime-Slayers Contributors
 """
 QuantumGuard Active Downgrade, Dependent-Key & Asymmetric-Abort Firewall.
 

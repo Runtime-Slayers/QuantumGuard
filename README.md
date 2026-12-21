@@ -430,4 +430,13 @@ QuantumGuard/
 
 ## Contributing
 
-Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for the PR workflow, CNSA 2.0 compliance rules, and required CI gates. For private vulnerability reports, see [SECURITY.md](SECURITY.md).
+Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for the PR workflow, DCO 1.1 sign-off, 2-person review rule, CNSA 2.0 compliance gates, and required CI checks.
+
+## Documentation & Governance
+
+- [Architecture](docs/ARCHITECTURE.md) — module architecture, `QG2\x01` hybrid handshake, ETSI 014 failover, and trust boundaries
+- [Security Assurance Case](docs/SECURITY_ASSURANCE_CASE.md) — claim-to-evidence traceability matrix & known limitations
+- [Governance](GOVERNANCE.md) — maintainer continuity, 2-person review, DCO 1.1, and automated testing policy
+- [Code of Conduct](CODE_OF_CONDUCT.md) — Contributor Covenant v2.1
+- [Security Policy](SECURITY.md) — coordinated vulnerability disclosure & public red-team challenge rules
+- [Roadmap](docs/ROADMAP.md) — `v0.2.x` → `v1.0.0` milestones (`SLH-DSA`, `quantum-radar`, ClusterFuzzLite)

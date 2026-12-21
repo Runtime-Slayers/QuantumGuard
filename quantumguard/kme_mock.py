@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Runtime-Slayers Contributors
 """
 ETSI GS QKD 014 v1.1.1 Compliant Mock Key Management Entity (KME) Server.
 

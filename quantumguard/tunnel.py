@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Runtime-Slayers Contributors
 """
 QuantumGuard Encrypted Asyncio TCP Proxy & Tunnel (CNSA 2.0 + ETSI GS QKD 014).
 

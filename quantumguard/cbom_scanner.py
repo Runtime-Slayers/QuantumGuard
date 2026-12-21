@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Runtime-Slayers Contributors
 """
 QuantumGuard Automated Cryptographic Bill of Materials (CBOM) Scanner & CI Policy Gate.
 
