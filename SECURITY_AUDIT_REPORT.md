@@ -101,3 +101,19 @@ All post-upgrade verification gates pass cleanly with exit code `0`:
 - `python -m quantumguard attack-test --spawn-local --count 1000`: **`1000 / 1000` blocked in `8.55 s` (`0` bypasses)**
 - `python -m quantumguard audit .`: **Exit `0`** (`20` files, `43` compliant assets, `0` violations)
 - `python -m quantumguard bench`: **`14.763 ms` mean handshake (`18,154 B`), `189.47 MB/s` (`0.084 s` for `16.0 MB`) echo throughput**
+
+---
+
+## 6. Extended Adversarial Assurance Suite Update (Dec 2026)
+
+See [benchmarks/EXTENDED_ASSURANCE_REPORT.md](benchmarks/EXTENDED_ASSURANCE_REPORT.md) and raw output [benchmarks/extended_assurance_report_2026_12.json](benchmarks/extended_assurance_report_2026_12.json) (branch `feat/extended-assurance-suite-v021`):
+
+- **Confirmed Defects Fixed:**
+  - `quantumguard/cbom_scanner.py`: added `ML-KEM-512` / `ml_kem_512` / `kyber512` AST (`QG-CNSA-001`) + non-Python (`QG-EXT-SUBPQC`) detection and dynamic `importlib.metadata` tool version (`"0.2.0"`).
+  - `quantumguard/tunnel.py`: guarded `key_provider` calls on `CNSA2_SUITE_HYBRID_QKD` so `CNSA2_SUITE_PQC_ONLY` fallback succeeds during ETSI 014 KME outages.
+- **Verified Suite Results:**
+  - **Suite A (`N=10,000`/class `dudect`):** `5/6` paths `|t| < 4.5` (`ML-KEM-1024` `0.4427`, hybrid `0.3962`, `ML-DSA-87` fixed `4 KB` `0.1353`, `ML-DSA-87` `64 B–16 KB` `1.2215`, `AES-256-GCM` tag byte-0 vs last-byte `0.2561`); valid vs invalid `AESGCM.decrypt()` hits `|t| = 43.0057` due to structural Python `InvalidTag` exception allocation.
+  - **Suite B (Active Network & Flood):** `9/9 PASS` (`460/460` rejected, `0` bypassed), including `60` concurrent slowloris/asymmetric-abort connections (`tasks_before=2 → tasks_after=2`).
+  - **Suite C (CIRG/CNSA-2.0 CBOM & `SLH-DSA`):** CycloneDX `1.6`, `mlkem512_flagged=True`, self-audit `0` violations, `pqc_only_tunnel_fallback_ok=True`; `SLH-DSA` (FIPS 205) unavailable in local `cryptography 50.0.0` wheel.
+  - **Suite D (`N=500` Fire-Control Echo & SatQKD `1%–11%`):** `256 B` p99 `0.6999 ms`, `1 KB` p99 `0.5855 ms`, `4 KB` p99 `0.5631 ms` (all `≤ 1.0 ms` target); `16 MB` bulk echo `60.5 MB/s` under back-to-back suite load; `11%` BB-qLDPC blind LER `0.815` vs `90%` heralded erasure `0.000`.
+  - **Suite E & Regression:** `7/7` vector manifests verified (`0` mismatches), `pytest -v`: **`47 passed, 2 warnings`** (`101.80 s`), `ruff check quantumguard --select S,B,E,F --ignore E501`: Exit `0`. `tamarin-prover` not installed locally (verified via GitHub Actions CI).

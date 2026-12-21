@@ -356,6 +356,25 @@ dist/quantumguard_cnsa2-0.2.0-py3-none-any.whl & dist/quantumguard_cnsa2-0.2.0.t
     - `Surface-d5` (`rate = 0.0400`, `n=25, k=1`): `block_ler` / `per_logical_qubit_ler` drops from `0.0842` `[0.0698, 0.1012]` (`0%` erasure, `217.1 ms`) to `0.0008` `[0.0001, 0.0047]` (`90%` erasure conversion, `211.3 ms`).
     - `BB-qLDPC-[[144,12,12]]` (`rate = 0.0833`, `n=144, k=12`, BP+OSD-cs order 2): at `0%` erasure (`531.6 ms`), `block_ler = 0.4242` `[0.3965, 0.4523]` corresponds to `per_logical_qubit_ler = 0.0450`; at `90%` erasure conversion (`95.5 ms`), both `block_ler` and `per_logical_qubit_ler` collapse to `0.0000` `[0.0000, 0.0032]` while delivering `2.08x` the encoding rate of `d=5` rotated surface code.
 
+### 5. Extended Adversarial Assurance Suite (Dec 2026 — `benchmarks/EXTENDED_ASSURANCE_REPORT.md`)
+
+Expanded verification across `N = 10,000`/class side-channel timing, 9 active adversarial network/flood classes, Dec-2026 CIRG/CNSA-2.0 CBOM agility, sub-ms fire-control transport (`N = 500`), and a `1%–11%` SatQKD QBER/erasure sweep ([full report](benchmarks/EXTENDED_ASSURANCE_REPORT.md) | [raw JSON](benchmarks/extended_assurance_report_2026_12.json)):
+
+- **Bugs Discovered & Fixed:**
+  - `quantumguard/cbom_scanner.py`: added explicit `ML-KEM-512` / `ml_kem_512` / `kyber512` AST (`QG-CNSA-001`) and non-Python (`QG-EXT-SUBPQC`) detection (`mlkem512_flagged = true`, `9/9` fixture violations), and replaced hardcoded `"0.1.0"` CycloneDX tool version with dynamic `importlib.metadata` lookup (`"0.2.0"`).
+  - `quantumguard/tunnel.py`: guarded `key_provider` calls on `suite_id == CNSA2_SUITE_HYBRID_QKD` so `CNSA2_SUITE_PQC_ONLY` fallback succeeds cleanly when no ETSI 014 KME is reachable (`pqc_only_tunnel_fallback_ok = true`, `50` hot-swap trials: `mean 14.378 ms`, `p99 18.93 ms`).
+- **Suite A — Side-Channel Timing (`N = 10,000`/class, `TEC 91011:2026` / `dudect`, gate `|t| < 4.5`):**
+  - **5/6 PASS:** `mlkem1024_decaps_valid_vs_1bit_flip` (`|t| = 0.4427`), `secp384r1_mlkem1024_hybrid_complete` (`|t| = 0.3962`), `mldsa87_sign_fixed_4kb` (`|t| = 0.1353`), `mldsa87_sign_varlen_64b_16kb` (`|t| = 1.2215`), `aes256gcm_verify_tag_byte0_vs_last` (`|t| = 0.2561`).
+  - **1 API-boundary FAIL (documented):** `aes256gcm_verify_valid_vs_tag_byte0` (`|t| = 43.0057`, `2.863 µs vs 3.493 µs`) due to Python/cryptography `InvalidTag` exception allocation on failure vs returning `bytes` on success.
+- **Suite B — Active Adversarial Matrix (`9/9 PASS`, `460/460` rejected, `0` bypassed):**
+  - `100.0%` blocked across `downgrade_rsa2048` (`50`), `downgrade_x25519_only` (`50`), `downgrade_mlkem512` (`50`), `boundary_len_0_1664_1665_1666_65536` (`50`), `replayed_handshake_nonces` (`50`), `bitflipped_mlkem1024_ct_implicit_reject` (`50`), `dup_seq_out_of_order_wrong_epoch` (`50`), `cross_session_transcript_splicing` (`50`), and `concurrent_slowloris_asymmetric_abort_60` (`60`, `300.47 ms`, `tasks_before=2 → tasks_after=2`, post-flood handshake healthy).
+- **Suite C — CIRG/CNSA-2.0 CBOM & `SLH-DSA` Probe:** CycloneDX `v1.6`, self-audit **`0` violations** (`10` files), hybrid fixture **`PASS`**; `SLH-DSA` (FIPS 205) not exposed in `cryptography 50.0.0` Python wheel (`pqcrypto`/`oqs`/`pyspx`/`sphincs` absent).
+- **Suite D — Sub-ms Fire-Control Echo (`N = 500`, `warmup = 50`) & `1%–11%` SatQKD Sweep:**
+  - Hybrid Handshake: `mean 15.6887 ms`, `p99 32.1651 ms`, `wire 18,154.0 B`.
+  - Steady-state encrypted echo (`≤ 1.0 ms` p99 target **PASS**): **`256 B`** p99 `0.6999 ms` (`2,780.5 pkt/s`), **`1 KB`** p99 `0.5855 ms` (`3,437.9 pkt/s`), **`4 KB`** p99 `0.5631 ms` (`3,479.4 pkt/s`); `16 MB` bulk echo `60.5 MB/s` under back-to-back suite load (vs `189.47 MB/s` standalone `bench`).
+  - SatQKD `1%–11%` sweep (`[[144,12,12]]`, `200` shots/pt): `f_EC=1.16` secret fraction hits `0.0` at `QBER = 10%`; at `11%`, blind block LER `0.815` (`463.469 ms`) vs `90%` heralded erasure LER `0.000` (`61.822 ms`). KME outage fails clean in `764.17 ms`.
+- **Suite E & Regression:** `7/7` bundled vector SHA-256 manifests verified (`0` mismatches); `47 passed, 2 warnings` in `pytest -v` (`42` baseline + `5` new). `tamarin-prover` verified via GitHub Actions CI (not installed locally on Windows).
+
 ---
 
 ## Project Structure
@@ -370,8 +389,11 @@ QuantumGuard/
 │   └── quantumguard-architecture.svg # Architecture & assurance overview diagram
 ├── benchmarks/
 │   ├── __init__.py
-│   ├── results.json               # Saved Sat-QKD + Regime I/II Erasure QEC JSON benchmark artifact
-│   └── satqkd_erasure_bench.py    # LEO finite-key BB84 & Stim vs. BB qLDPC runner
+│   ├── EXTENDED_ASSURANCE_REPORT.md        # Dec 2026 extended Suite A–E summary & open gaps
+│   ├── extended_assurance_bench.py         # N=10,000 dudect, 9-vector attack, CIRG & fire-control runner
+│   ├── extended_assurance_report_2026_12.json # Raw Dec 2026 extended assurance metrics JSON
+│   ├── results.json                        # Saved Sat-QKD + Regime I/II Erasure QEC JSON benchmark artifact
+│   └── satqkd_erasure_bench.py             # LEO finite-key BB84 & Stim vs. BB qLDPC runner
 ├── dist/                          # Built `.whl` and `.tar.gz` artifacts (gitignored)
 ├── formal/
 │   ├── README.md                  # Tamarin Prover Docker & CI instructions
@@ -392,6 +414,7 @@ QuantumGuard/
 │   ├── vectors/                   # SHA-256 verified C2SP Wycheproof & NIST ACVP FIPS 203/204 JSONs
 │   ├── test_cbom_and_dashboard.py # CBOM multi-language audit, FastAPI UI, kme-mock & QEC tests
 │   ├── test_crypto_core.py        # FIPS sizes, KEM, HTTP ETSI 014, UUIDv7 TTL/LRU, HKDF, AEAD & MAC tests
+│   ├── test_extended_assurance.py # Extended Suite A–E regression tests (dudect, MITM, CIRG, echo, KAT)
 │   ├── test_security_fuzz.py      # Hypothesis property fuzzing & Schemathesis ASGI OpenAPI tests
 │   ├── test_tunnel_and_guard.py   # Live tunnel, proxy bridge, abort & 1,000-attack binary tests
 │   └── test_wycheproof_and_kat.py # Wycheproof, NIST ACVP KAT, zeroization, dudect & Tamarin checks
