@@ -4,7 +4,7 @@
 [![CI & Tamarin Verification](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/ci.yml/badge.svg)](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/ci.yml)
 [![CNSA 2.0 CBOM Gate](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/quantumguard-cbom.yml/badge.svg)](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/quantumguard-cbom.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Runtime-Slayers/QuantumGuard/badge)](https://scorecard.dev/viewer/?uri=github.com/Runtime-Slayers/QuantumGuard)
-[![OpenSSF Best Practices](https://www.bestpractices.dev/en/projects/pending/badge)](https://www.bestpractices.dev/en)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/18480/badge)](https://www.bestpractices.dev/projects/18480)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 ![Standards: CNSA 2.0 / FIPS 203 & 204](https://img.shields.io/badge/standards-CNSA%202.0%20%7C%20FIPS%20203%20%7C%20FIPS%20204-0ea5e9)
@@ -427,3 +427,7 @@ QuantumGuard/
 ├── README.md
 └── SECURITY_AUDIT_REPORT.md
 ```
+
+## Contributing
+
+Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for the PR workflow, CNSA 2.0 compliance rules, and required CI gates. For private vulnerability reports, see [SECURITY.md](SECURITY.md).
