@@ -6,6 +6,7 @@ import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import ssl
 import threading
 import time
 import uuid
@@ -167,6 +168,34 @@ def test_etsi_014_http_client_integration() -> None:
         srv.shutdown()
         srv.server_close()
         t.join(timeout=2.0)
+
+
+def test_etsi_014_client_custom_ca_bundle(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    ca_file = tmp_path / "custom-ca.pem"
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    requested_ca_files: list[str | None] = []
+
+    def create_default_context(*, cafile: str | None = None) -> ssl.SSLContext:
+        requested_ca_files.append(cafile)
+        return context
+
+    monkeypatch.setattr(ssl, "create_default_context", create_default_context)
+    client = Etsi014Client("https://kms.example", verify_tls=str(ca_file))
+    http_client = client._client()
+    try:
+        assert requested_ca_files == [str(ca_file)]
+        assert context.verify_mode == ssl.CERT_REQUIRED
+        assert context.check_hostname is True
+    finally:
+        http_client.close()
+
+
+def test_etsi_014_client_fails_closed_if_tls_setting_changes() -> None:
+    client = Etsi014Client("https://kms.example")
+    client.verify_tls = False
+
+    with pytest.raises(CryptoEngineError, match="must remain enabled"):
+        client._client()
 
 
 def test_dependent_key_binding_and_aead_ratchet() -> None:
