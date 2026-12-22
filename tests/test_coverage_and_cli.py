@@ -17,8 +17,6 @@ from unittest.mock import patch
 
 import httpx
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import ec
 
 from quantumguard import cli
 from quantumguard.crypto_core import (
@@ -237,11 +235,6 @@ def test_crypto_core_validation_and_edge_branches() -> None:
         eph.complete(b"short")
     with pytest.raises(CryptoEngineError):
         responder_encapsulate_hybrid(b"short")
-    # Point at infinity / malformed share test via P-384 uncompressed point + wrong length
-    p384_pt = ec.generate_private_key(ec.SECP384R1()).public_key().public_bytes(
-        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
-    )
-    assert len(p384_pt) == 97
     with pytest.raises(CryptoEngineError):
         derive_hybrid_session_keys(b"x" * 16, b"y" * 32, b"z" * 32, b"t", CNSA2_SUITE_HYBRID_QKD, "id")
     with pytest.raises(CryptoEngineError):
