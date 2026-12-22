@@ -6,7 +6,7 @@ This document defines decision-making, maintainer continuity, review standards, 
 
 | Role | Responsibilities | Continuity Policy |
 |---|---|---|
-| **Lead Maintainer(s)** (`@Runtime-Slayers`) | Release signing, PyPI Trusted Publishing (OIDC), branch protection, security advisory triage | Minimum **2 maintainers** designated with repository admin, PyPI publisher, and OpenSSF Best Practices access so operations continue seamlessly if any maintainer is unavailable |
+| **Lead Maintainer(s)** (`@BRR1154`, `@sepas1609`, `@<friend-2-handle>`) | Release signing, PyPI Trusted Publishing (OIDC), branch protection, security advisory triage | Minimum **2 maintainers** designated with repository admin, PyPI publisher, and OpenSSF Best Practices access so operations continue seamlessly if any maintainer is unavailable |
 | **Security & Crypto Reviewers** | Audit changes to `quantumguard/crypto_core.py`, `guard.py`, `tunnel.py`, `formal/*.spthy`, and `demo_server/` | Required sign-off on cryptographic/wire-protocol changes |
 | **Community Contributors** | Bug reports, tests, docs, CBOM rules, and PRs labeled `good first issue` | Open to all contributors agreeing to [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) and DCO 1.1 |
 
