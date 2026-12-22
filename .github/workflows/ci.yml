@@ -27,14 +27,24 @@ jobs:
 
       - name: Install package with dev and benchmark extras
         run: |
-          pip install --no-cache-dir -e ".[dev,bench]"
+          pip install --no-cache-dir -e ".[dev,bench]" "pytest-cov==7.1.0"
 
-      - name: Run full pytest suite
+      - name: Run full pytest suite with branch coverage gate (>= 90%)
         env:
           PYTHONUNBUFFERED: "1"
           PYTHONFAULTHANDLER: "1"
         run: |
-          python -m pytest -v -s --timeout=120 --timeout-method=thread --durations=10
+          python -m pytest -v -s --timeout=120 --timeout-method=thread --durations=10 --cov=quantumguard --cov-branch --cov-report=term-missing --cov-fail-under=90
+
+      - name: Verify reproducible wheel build (SOURCE_DATE_EPOCH)
+        run: |
+          pip install --no-cache-dir "build==1.5.0"
+          export SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"
+          export PYTHONHASHSEED=0
+          python -m build --wheel --outdir dist-a/
+          python -m build --wheel --outdir dist-b/
+          test "$(sha256sum dist-a/*.whl | awk '{print $1}')" = "$(sha256sum dist-b/*.whl | awk '{print $1}')"
+          rm -rf dist-a dist-b
 
       - name: Run Bandit static security scan
         run: |

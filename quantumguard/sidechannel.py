@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Runtime-Slayers Contributors
 """
 QuantumGuard Statistical Timing Side-Channel Detector (India TEC 91011:2026 / dudect).
 
