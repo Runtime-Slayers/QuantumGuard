@@ -225,6 +225,27 @@ def test_etsi_014_client_preserves_httpx_default_trust_store(monkeypatch: pytest
     assert client_options["verify"] is True
 
 
+def test_etsi_014_insecure_http_opt_in_does_not_disable_tls_verification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client_options: dict[str, object] = {}
+
+    def create_client(**kwargs: object) -> None:
+        client_options.update(kwargs)
+
+    monkeypatch.setattr("quantumguard.crypto_core.httpx.Client", create_client)
+    client = Etsi014Client(
+        "http://kms.example", verify_tls=False, allow_insecure_http=True
+    )
+
+    assert client._client() is None
+    assert client_options["verify"] is True
+    with pytest.raises(CryptoEngineError, match="disabled TLS certificate verification"):
+        Etsi014Client(
+            "https://kms.example", verify_tls=False, allow_insecure_http=True
+        )
+
+
 def test_etsi_014_client_fails_closed_if_tls_setting_changes() -> None:
     client = Etsi014Client("https://kms.example")
     client.verify_tls = False
