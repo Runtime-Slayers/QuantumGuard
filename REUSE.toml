@@ -1,0 +1,10 @@
+version = 1
+SPDX-PackageName = "QuantumGuard"
+SPDX-PackageSupplier = "Runtime-Slayers (https://github.com/Runtime-Slayers/QuantumGuard)"
+SPDX-PackageDownloadLocation = "https://github.com/Runtime-Slayers/QuantumGuard"
+
+[[annotations]]
+path = "**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Boddu Saran / Runtime-Slayers"
+SPDX-License-Identifier = "MIT"

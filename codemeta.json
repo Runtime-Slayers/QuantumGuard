@@ -1,0 +1,48 @@
+{
+  "@context": "https://doi.org/10.5063/schema/codemeta-2.0",
+  "@type": "SoftwareSourceCode",
+  "name": "QuantumGuard",
+  "description": "CNSA 2.0 Hybrid PQC (SecP384r1MLKEM1024 + ML-DSA-87) + ETSI GS QKD 014 Transport, Active Downgrade Firewall, CBOM Gate, Wycheproof/NIST KATs, TEC 91011:2026 dudect & Tamarin Prover Formal Model",
+  "codeRepository": "https://github.com/Runtime-Slayers/QuantumGuard",
+  "issueTracker": "https://github.com/Runtime-Slayers/QuantumGuard/issues",
+  "version": "0.2.1",
+  "dateModified": "2026-12-22",
+  "dateCreated": "2026-12-22",
+  "author": [
+    {
+      "@type": "Person",
+      "@id": "https://orcid.org/0009-0006-4010-050X",
+      "givenName": "Saran",
+      "familyName": "Boddu",
+      "affiliation": {
+        "@type": "Organization",
+        "name": "Amrita School of Artificial Intelligence, Amrita Vishwa Vidyapeetham, Coimbatore"
+      }
+    },
+    {
+      "@type": "Person",
+      "name": "B. Rajendra Reddy"
+    },
+    {
+      "@type": "Person",
+      "name": "BRR1154"
+    }
+  ],
+  "license": "https://spdx.org/licenses/MIT",
+  "programmingLanguage": "Python",
+  "keywords": [
+    "post-quantum-cryptography",
+    "cnsa-2.0",
+    "ml-kem-1024",
+    "ml-dsa-87",
+    "qkd",
+    "etsi-014",
+    "cbom",
+    "cyclonedx",
+    "downgrade-firewall",
+    "fips-203",
+    "fips-204"
+  ],
+  "url": "https://pypi.org/project/quantumguard-cnsa2/",
+  "downloadUrl": "https://pypi.org/project/quantumguard-cnsa2/"
+}
