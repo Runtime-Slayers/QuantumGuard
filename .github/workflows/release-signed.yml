@@ -31,6 +31,9 @@ jobs:
         run: |
           pip install --no-cache-dir "build==1.5.0" "twine==7.0.0"
 
+      - name: Install Cosign for keyless Sigstore release signing
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
       - name: Build reproducible sdist and wheel with SOURCE_DATE_EPOCH
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"
@@ -39,6 +42,12 @@ jobs:
           python -m twine check dist/*
           (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
+
+      - name: Sign release artifacts with Cosign keyless Sigstore bundles
+        run: |
+          for f in dist/*.whl dist/*.tar.gz dist/SHA256SUMS.txt; do
+            cosign sign-blob --yes --bundle "${f}.sigstore.json" "$f"
+          done
 
       - name: Generate Sigstore Build Provenance Attestation
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
@@ -56,3 +65,4 @@ jobs:
             dist/*.whl
             dist/*.tar.gz
             dist/SHA256SUMS.txt
+            dist/*.sigstore.json

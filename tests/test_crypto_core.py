@@ -156,7 +156,7 @@ def test_etsi_014_http_client_integration() -> None:
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     try:
-        client = Etsi014Client(f"http://127.0.0.1:{port}", verify_tls=False)
+        client = Etsi014Client(f"http://127.0.0.1:{port}")
         enc_key = client.get_key("peer-sae", size_bits=256)
         dec_key = client.get_key_with_ids("peer-sae", enc_key.key_id)
         assert enc_key.key_id == key_id
