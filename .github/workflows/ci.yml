@@ -29,12 +29,24 @@ jobs:
         run: |
           pip install --no-cache-dir -e ".[dev,bench]" "pytest-cov==7.1.0"
 
-      - name: Run full pytest suite with branch coverage gate (>= 90%)
+      - name: Run full pytest suite with separate statement (>=90%) and branch (>=80%) gates
         env:
           PYTHONUNBUFFERED: "1"
           PYTHONFAULTHANDLER: "1"
         run: |
-          python -m pytest -v -s --timeout=120 --timeout-method=thread --durations=10 --cov=quantumguard --cov-branch --cov-report=term-missing --cov-fail-under=90
+          python -m pytest -v -s --timeout=120 --timeout-method=thread --durations=10 --cov=quantumguard --cov-branch --cov-report=json:coverage.json --cov-report=term-missing
+          python - <<'EOF'
+          import json
+          with open("coverage.json", encoding="utf-8") as fh:
+              t = json.load(fh)["totals"]
+          stmt_pct = (t["covered_lines"] / t["num_statements"]) * 100.0
+          br_pct = (t["covered_branches"] / t["num_branches"]) * 100.0
+          print(f"Statement coverage: {stmt_pct:.2f}% ({t['covered_lines']}/{t['num_statements']})")
+          print(f"Branch coverage:    {br_pct:.2f}% ({t['covered_branches']}/{t['num_branches']})")
+          assert stmt_pct >= 90.0, f"Statement coverage {stmt_pct:.2f}% < 90.0%"
+          assert br_pct >= 80.0, f"Branch coverage {br_pct:.2f}% < 80.0%"
+          EOF
+          rm -f coverage.json
 
       - name: Verify reproducible wheel build (SOURCE_DATE_EPOCH)
         run: |

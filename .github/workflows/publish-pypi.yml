@@ -1,6 +1,9 @@
 name: Publish QuantumGuard to PyPI
 
 on:
+  push:
+    tags:
+      - "v*"
   release:
     types: [published]
   workflow_dispatch:
@@ -57,7 +60,7 @@ jobs:
   publish-pypi:
     name: Publish quantumguard-cnsa2 via PyPI Trusted Publishing (OIDC)
     needs: build-dist
-    if: github.event_name == 'release' || inputs.repository_target == 'pypi'
+    if: github.event_name == 'release' || startsWith(github.ref, 'refs/tags/v') || inputs.repository_target == 'pypi'
     runs-on: ubuntu-latest
     environment:
       name: pypi

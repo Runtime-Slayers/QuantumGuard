@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quantumguard-cnsa2"
-version = "0.2.0"
+version = "0.2.1"
 description = "CNSA 2.0 Hybrid PQC (SecP384r1MLKEM1024 + ML-DSA-87) + ETSI GS QKD 014 Transport, Downgrade Firewall & Automated CBOM CI Gate"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -58,6 +58,7 @@ bench = [
 ]
 dev = [
     "pytest>=8.0.0",
+    "pytest-cov>=5.0.0",
     "pytest-timeout>=2.3.0",
     "bandit>=1.7.0",
     "ruff>=0.15.0",

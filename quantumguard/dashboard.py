@@ -29,7 +29,7 @@ from quantumguard.tunnel import TunnelClient, TunnelServer
 
 app = FastAPI(
     title="QuantumGuard CNSA 2.0 + ETSI 014 Console",
-    version="0.2.0",
+    version="0.2.1",
     description="Live CNSA 2.0 Hybrid PQC + ETSI GS QKD 014 Transport, Downgrade Firewall & CBOM Gate",
 )
 

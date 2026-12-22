@@ -392,3 +392,40 @@ def test_tunnel_and_sidechannel_edge_branches() -> None:
         run_tec_91011_suite(samples_per_class=100)
     rep = run_tec_91011_suite(samples_per_class=2000, warmup_samples=50)
     assert rep.to_dict()["samples_per_class"] == 2000
+
+    # Extra real branch coverage: empty writable memoryview, non-dict JSON, bad magic/oversize,
+    # truncated binary hellos, nonce/qkd eviction, and degenerate percentile crop fallback
+    zeroize_bytes(memoryview(bytearray()))
+    with pytest.raises(CryptoEngineError, match="object"):
+        parse_json_frame_dict(b"[1, 2, 3]")
+    with pytest.raises(CryptoEngineError, match="magic"):
+        decode_wire_frame_bytes(b"BAD!" + struct.pack(">BI", FT_APP_DATA, 0))
+    with pytest.raises(CryptoEngineError, match="Oversized"):
+        decode_wire_frame_bytes(FRAME_MAGIC + struct.pack(">BI", FT_APP_DATA, MAX_FRAME_BYTES + 1))
+    with pytest.raises(DowngradeBlockedError):
+        decode_client_hello_bin(b"tiny")
+    with pytest.raises(DowngradeBlockedError):
+        decode_server_hello_bin(b"tiny")
+    fw_ev = HandshakeFirewall(SecurityPolicy(nonce_cache_size=1))
+    assert fw_ev._register_nonce("aa" * 32) is True
+    assert fw_ev._register_nonce("bb" * 32) is True
+    assert fw_ev._register_nonce("aa" * 32) is True  # evicted oldest
+    assert fw_ev._register_qkd_id("id-1") is True
+    assert fw_ev._register_qkd_id("id-2") is True
+    assert fw_ev._register_qkd_id("id-1") is True  # evicted oldest
+    # _record_block rollover > 1000
+    for idx in range(1002):
+        fw_ev._record_block(fw_ev.inspect_client_hello({"suite_id": idx}))
+    assert len(fw_ev.blocked_events) <= 1000
+    # Degenerate crop window hits raw fallback branch
+    d_res = run_dudect_test(
+        name="tiny_crop",
+        description="Degenerate crop fallback check",
+        class0_inputs=[0] * 20,
+        class1_inputs=[1] * 20,
+        target_fn=lambda x: x,
+        warmup_samples=0,
+        crop_low=0.0,
+        crop_high=0.01,
+    )
+    assert d_res.cropped_n0 >= 2 and d_res.cropped_n1 >= 2

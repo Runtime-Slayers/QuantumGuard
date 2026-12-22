@@ -37,9 +37,9 @@ sequenceDiagram
 
 ## 3. ETSI GS QKD 014 Failover State Machine
 
-1. **`HYBRID_QKD_ACTIVE`**: `suite_id == SecP384r1MLKEM1024+MLDSA87+ETSI014` (`require_qkd_binding=True`); both peers consume matching single-use `key_ID` within `300 s` TTL and `QBER < 11%` / `SKR > 0`.
-2. **`KME_DEGRADED_OR_OUTAGE`**: Unreachable KME, HTTP `404/410`, or `QBER >= 11%` triggers **fail-closed rejection** on strict hybrid policy (never silent plaintext or classical fallback).
-3. **`PQC_ONLY_FALLBACK`**: When operator policy explicitly sets `require_qkd_binding=False` and `suite_id == SecP384r1MLKEM1024+MLDSA87`, `TunnelClient`/`TunnelServer` bypass `key_provider` cleanly and maintain full `SecP384r1MLKEM1024` + `ML-DSA-87` + `AES-256-GCM` security (`pqc_only_tunnel_fallback_ok = true`).
+1. **`HYBRID_QKD_ACTIVE`**: `suite_id == SecP384r1MLKEM1024+MLDSA87+ETSI014` (`require_qkd_binding=True`); both peers consume matching single-use `key_ID` within `300 s` TTL. High-QBER rejection (`QBER >= 11%` / `SKR <= 0`) applies to QKD providers/policies that enforce QBER thresholds (e.g., `SimulatedLEOBB84Provider`); `Etsi014Client.get_key` reports link `qber` telemetry to callers for policy enforcement.
+2. **`KME_DEGRADED_OR_OUTAGE`**: In default strict hybrid mode (`require_qkd_binding=True`), an unreachable KME, HTTP `404/410`, or provider-rejected key triggers **fail-closed rejection** — never a silent downgrade to PQC-only, classical, or plaintext transport.
+3. **`PQC_ONLY_FALLBACK`**: Strictly an **explicit operator configuration choice** (setting `require_qkd_binding=False` and `suite_id == SecP384r1MLKEM1024+MLDSA87`). Under that explicit policy, `TunnelClient`/`TunnelServer` bypass `key_provider` cleanly and maintain full `SecP384r1MLKEM1024` + `ML-DSA-87` + `AES-256-GCM` security (`pqc_only_tunnel_fallback_ok = true`).
 
 ## 4. `demo_server` ASGI Security Middleware & Trust Boundaries
 
