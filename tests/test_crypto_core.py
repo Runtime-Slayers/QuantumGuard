@@ -6,6 +6,7 @@ import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import ssl
 import threading
 import time
 import uuid
@@ -156,7 +157,7 @@ def test_etsi_014_http_client_integration() -> None:
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     try:
-        client = Etsi014Client(f"http://127.0.0.1:{port}", verify_tls=False)
+        client = Etsi014Client(f"http://127.0.0.1:{port}")
         enc_key = client.get_key("peer-sae", size_bits=256)
         dec_key = client.get_key_with_ids("peer-sae", enc_key.key_id)
         assert enc_key.key_id == key_id
@@ -167,6 +168,90 @@ def test_etsi_014_http_client_integration() -> None:
         srv.shutdown()
         srv.server_close()
         t.join(timeout=2.0)
+
+
+def test_etsi_014_client_custom_ca_bundle(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    ca_file = tmp_path / "custom-ca.pem"
+    ca_file.touch()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    requested_ca_locations: list[dict[str, str]] = []
+
+    def create_default_context(**kwargs: str) -> ssl.SSLContext:
+        requested_ca_locations.append(kwargs)
+        return context
+
+    monkeypatch.setattr(ssl, "create_default_context", create_default_context)
+    client = Etsi014Client("https://kms.example", verify_tls=str(ca_file))
+    http_client = client._client()
+    try:
+        assert requested_ca_locations == [{"cafile": str(ca_file)}]
+        assert context.verify_mode == ssl.CERT_REQUIRED
+        assert context.check_hostname is True
+    finally:
+        http_client.close()
+
+
+def test_etsi_014_client_custom_ca_directory(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    ca_directory = tmp_path / "custom-ca-dir"
+    ca_directory.mkdir()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    requested_ca_locations: list[dict[str, str]] = []
+
+    def create_default_context(**kwargs: str) -> ssl.SSLContext:
+        requested_ca_locations.append(kwargs)
+        return context
+
+    monkeypatch.setattr(ssl, "create_default_context", create_default_context)
+    client = Etsi014Client("https://kms.example", verify_tls=str(ca_directory))
+    http_client = client._client()
+    try:
+        assert requested_ca_locations == [{"capath": str(ca_directory)}]
+        assert context.verify_mode == ssl.CERT_REQUIRED
+        assert context.check_hostname is True
+    finally:
+        http_client.close()
+
+
+def test_etsi_014_client_preserves_httpx_default_trust_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    client_options: dict[str, object] = {}
+
+    def create_client(**kwargs: object) -> None:
+        client_options.update(kwargs)
+
+    monkeypatch.setattr("quantumguard.crypto_core.httpx.Client", create_client)
+    client = Etsi014Client("https://kms.example")
+
+    assert client._client() is None
+    assert client_options["verify"] is True
+
+
+def test_etsi_014_insecure_http_opt_in_does_not_disable_tls_verification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client_options: dict[str, object] = {}
+
+    def create_client(**kwargs: object) -> None:
+        client_options.update(kwargs)
+
+    monkeypatch.setattr("quantumguard.crypto_core.httpx.Client", create_client)
+    client = Etsi014Client(
+        "http://kms.example", verify_tls=False, allow_insecure_http=True
+    )
+
+    assert client._client() is None
+    assert client_options["verify"] is True
+    with pytest.raises(CryptoEngineError, match="disabled TLS certificate verification"):
+        Etsi014Client(
+            "https://kms.example", verify_tls=False, allow_insecure_http=True
+        )
+
+
+def test_etsi_014_client_fails_closed_if_tls_setting_changes() -> None:
+    client = Etsi014Client("https://kms.example")
+    client.verify_tls = False
+
+    with pytest.raises(CryptoEngineError, match="must remain enabled"):
+        client._client()
 
 
 def test_dependent_key_binding_and_aead_ratchet() -> None:

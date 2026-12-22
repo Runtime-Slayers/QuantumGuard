@@ -205,6 +205,8 @@ def test_crypto_core_validation_and_edge_branches() -> None:
     # Etsi014Client edge validation
     with pytest.raises(CryptoEngineError, match="unencrypted HTTP"):
         Etsi014Client("http://example.com:8443")
+    with pytest.raises(CryptoEngineError, match="disabled TLS certificate verification"):
+        Etsi014Client("https://example.com:8443", verify_tls=False)
     with pytest.raises(CryptoEngineError, match="Unsupported"):
         Etsi014Client("ftp://127.0.0.1:21")
     with pytest.raises(CryptoEngineError):

@@ -1,10 +1,10 @@
-# QuantumGuard (`quantumguard-cnsa2` v0.2.0)
+# QuantumGuard (`quantumguard-cnsa2` v0.2.2)
 
 [![PyPI version](https://img.shields.io/pypi/v/quantumguard-cnsa2.svg)](https://pypi.org/project/quantumguard-cnsa2/)
 [![CI & Tamarin Verification](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/ci.yml/badge.svg)](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/ci.yml)
 [![CNSA 2.0 CBOM Gate](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/quantumguard-cbom.yml/badge.svg)](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/quantumguard-cbom.yml)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Runtime-Slayers/QuantumGuard/badge)](https://scorecard.dev/viewer/?uri=github.com/Runtime-Slayers/QuantumGuard)
-[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/18480/badge)](https://www.bestpractices.dev/projects/18480)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/18480/badge)](https://www.bestpractices.dev/en/projects/18480/gold)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 ![Standards: CNSA 2.0 / FIPS 203 & 204](https://img.shields.io/badge/standards-CNSA%202.0%20%7C%20FIPS%20203%20%7C%20FIPS%20204-0ea5e9)
@@ -432,10 +432,21 @@ QuantumGuard/
 
 Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for the PR workflow, DCO 1.1 sign-off, 2-person review rule, CNSA 2.0 compliance gates, and required CI checks.
 
+## Live Public PQC Verification
+
+- **Live Render PQC Demo:** https://quantumguard-pqc-demo.onrender.com (`/health`, `/pqc-status`, `/challenge-verify`, `/docs`)
+- **External TLS Scans (Dec 22, 2026):**
+  - **DigiCert PQC Checker:** PASS (TLS 1.3 + quantum-safe key exchange)
+  - **ThreatPrevent PQC TLS Checker:** PASS (`TLSv1.3`, negotiated hybrid group `X25519MLKEM768`, verified certificate)
+- **Live PyPI Package:** https://pypi.org/project/quantumguard-cnsa2/
+- **OpenSSF Scorecard:** https://scorecard.dev/viewer/?uri=github.com/Runtime-Slayers/QuantumGuard
+- **OpenSSF Best Practices (Project 18480 — Gold, 100%):** https://www.bestpractices.dev/en/projects/18480/gold
+
 ## Documentation & Governance
 
 - [Architecture](docs/ARCHITECTURE.md) — module architecture, `QG2\x01` hybrid handshake, ETSI 014 failover, and trust boundaries
 - [Security Assurance Case](docs/SECURITY_ASSURANCE_CASE.md) — claim-to-evidence traceability matrix & known limitations
+- [CERT-In PQC Advisory Mapping](docs/CERT_IN_COMPLIANCE.md) — engineering mapping against `CIAD-2026-0063`, NSA CNSA 2.0, and NIST FIPS 203/204
 - [Governance](GOVERNANCE.md) — maintainer continuity, 2-person review, DCO 1.1, and automated testing policy
 - [Code of Conduct](CODE_OF_CONDUCT.md) — Contributor Covenant v2.1
 - [Security Policy](SECURITY.md) — coordinated vulnerability disclosure & public red-team challenge rules

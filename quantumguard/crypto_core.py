@@ -24,7 +24,9 @@ import contextlib
 import hashlib
 import hmac
 import math
+import os
 import secrets
+import ssl
 import struct
 import threading
 import time
@@ -465,16 +467,34 @@ class Etsi014Client(KeyProvider):
             )
         if parsed_url.scheme not in {"http", "https"}:
             raise CryptoEngineError(f"Unsupported ETSI 014 URL scheme: {parsed_url.scheme!r}")
+        if verify_tls is False and parsed_url.scheme == "https":
+            raise CryptoEngineError(
+                f"Refusing disabled TLS certificate verification for ETSI 014 KMS endpoint {base_url!r}"
+            )
+        if verify_tls is False and not allow_insecure_http:
+            raise CryptoEngineError(
+                "Refusing disabled TLS verification without allow_insecure_http=True"
+            )
         self.base_url = base_url.rstrip("/")
         self.timeout_sec = timeout_sec
         self.verify_tls = verify_tls
         self.client_cert = client_cert
+        self._allow_insecure_http = allow_insecure_http
 
     def _client(self) -> httpx.Client:
+        if isinstance(self.verify_tls, str):
+            ca_location = "capath" if os.path.isdir(self.verify_tls) else "cafile"
+            ssl_ctx: ssl.SSLContext | bool = ssl.create_default_context(
+                **{ca_location: self.verify_tls}
+            )
+        elif self.verify_tls is True or self._allow_insecure_http:
+            ssl_ctx = True
+        else:
+            raise CryptoEngineError("TLS certificate verification must remain enabled for ETSI 014 HTTPS calls")
         return httpx.Client(
             base_url=self.base_url,
             timeout=self.timeout_sec,
-            verify=self.verify_tls,
+            verify=ssl_ctx,
             cert=self.client_cert,
         )
 

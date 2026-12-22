@@ -566,11 +566,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     results = run_benchmark_suite(fast=args.fast, seed=args.seed)
-    print(f"=== LEO Decoy-BB84 Link Budget (500 km altitude, 625 MHz source) ===")
+    print("=== LEO Decoy-BB84 Link Budget (500 km altitude, 625 MHz source) ===")
     for row in results["leo_decoy_bb84_link_budget"]:
+        # Report physical optical telemetry rate (bps); no key material is printed.
+        elev = float(row["elevation_deg"])
+        loss_db = float(row["total_loss_db"])
+        qber_pct = float(row["qber_percent"])
+        throughput_bps = float(row["secret_key_rate_bps"])
         print(
-            f"  elev={row['elevation_deg']:4.1f} deg | loss={row['total_loss_db']:6.2f} dB | "
-            f"QBER={row['qber_percent']:6.3f}% | SKR={row['secret_key_rate_bps']:10.2f} bps"
+            f"  elev={elev:4.1f} deg | loss={loss_db:6.2f} dB | "
+            f"QBER={qber_pct:6.3f}% | rate={throughput_bps:10.2f} bps"
         )
 
     print(f"\n=== QEC Pauli vs. Erasure Crossover Summary (erasure noise_model: {results['noise_model']}) ===")
