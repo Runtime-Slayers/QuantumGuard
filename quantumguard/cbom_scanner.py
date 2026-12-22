@@ -25,7 +25,7 @@ from typing import Any
 try:
     _QG_VERSION = _pkg_version("quantumguard-cnsa2")
 except PackageNotFoundError:
-    _QG_VERSION = "0.2.0"
+    _QG_VERSION = "0.2.1"
 
 SCAN_EXTENSIONS: frozenset[str] = frozenset(
     {".py", ".c", ".cpp", ".h", ".js", ".ts", ".yml", ".yaml", ".conf"}

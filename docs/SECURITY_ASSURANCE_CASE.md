@@ -4,7 +4,7 @@ This assurance case maps explicit **top-level security claims** to reproducible,
 
 ## Top-Level Claim
 
-> **QuantumGuard (`quantumguard-cnsa2 v0.2.0`) enforces post-quantum CNSA 2.0 hybrid confidentiality and authentication (`SecP384r1MLKEM1024` + `ML-DSA-87` + optional `ETSI GS QKD 014`) with fail-closed downgrade/replay resistance, bounded DoS exposure, and reproducible supply-chain integrity.**
+> **QuantumGuard (`quantumguard-cnsa2 v0.2.1`) enforces post-quantum CNSA 2.0 hybrid confidentiality and authentication (`SecP384r1MLKEM1024` + `ML-DSA-87` + optional `ETSI GS QKD 014`) with fail-closed downgrade/replay resistance, bounded DoS exposure, and reproducible supply-chain integrity. While `ML-DSA-87` handshake signatures are always verified cryptographically over the canonical transcript, strict peer identity pinning requires populating `SecurityPolicy.trusted_peer_fingerprints`.**
 
 ## Claim-to-Evidence Traceability Matrix
 

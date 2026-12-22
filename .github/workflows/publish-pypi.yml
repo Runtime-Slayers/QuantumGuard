@@ -1,6 +1,9 @@
 name: Publish QuantumGuard to PyPI
 
 on:
+  push:
+    tags:
+      - "v*"
   release:
     types: [published]
   workflow_dispatch:
@@ -54,10 +57,57 @@ jobs:
           name: quantumguard-cnsa2-dists
           path: dist/*
 
+  verify-signed-release:
+    name: Verify Signed GitHub Release Before Tag PyPI Publish
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - name: Wait for Signed Release workflow and verify release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+          TARGET_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          deadline=$((SECONDS + 720))
+          while true; do
+            runs_json="$(gh api "repos/${REPO}/actions/workflows/release-signed.yml/runs?event=push&head_sha=${TARGET_SHA}&per_page=10")"
+            status="$(printf '%s' "$runs_json" | python3 -c 'import json,os,sys; tag=os.environ["TAG_NAME"]; rs=[r for r in json.load(sys.stdin).get("workflow_runs",[]) if r.get("head_branch")==tag]; print(rs[0]["status"] if rs else "missing")')"
+            conclusion="$(printf '%s' "$runs_json" | python3 -c 'import json,os,sys; tag=os.environ["TAG_NAME"]; rs=[r for r in json.load(sys.stdin).get("workflow_runs",[]) if r.get("head_branch")==tag]; print((rs[0].get("conclusion") or "") if rs else "")')"
+            echo "release-signed.yml for ${TARGET_SHA}: status=${status} conclusion=${conclusion}"
+            if [ "$status" = "completed" ]; then
+              if [ "$conclusion" != "success" ]; then
+                echo "Signed release workflow did not succeed (conclusion=${conclusion}); blocking PyPI upload." >&2
+                exit 1
+              fi
+              break
+            fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "Timed out waiting for Signed Release workflow on ${TARGET_SHA}; blocking PyPI upload." >&2
+              exit 1
+            fi
+            sleep 15
+          done
+          gh release view "$TAG_NAME" --repo "$REPO" --json assets --jq '.assets[].name' | grep -Fx "SHA256SUMS.txt"
+
   publish-pypi:
     name: Publish quantumguard-cnsa2 via PyPI Trusted Publishing (OIDC)
-    needs: build-dist
-    if: github.event_name == 'release' || inputs.repository_target == 'pypi'
+    needs: [build-dist, verify-signed-release]
+    if: >-
+      !cancelled() &&
+      needs.build-dist.result == 'success' &&
+      (needs.verify-signed-release.result == 'success' || needs.verify-signed-release.result == 'skipped') &&
+      (
+        github.event_name == 'release' ||
+        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.verify-signed-release.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.repository_target == 'pypi')
+      )
     runs-on: ubuntu-latest
     environment:
       name: pypi
