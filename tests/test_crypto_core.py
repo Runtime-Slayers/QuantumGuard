@@ -172,22 +172,57 @@ def test_etsi_014_http_client_integration() -> None:
 
 def test_etsi_014_client_custom_ca_bundle(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     ca_file = tmp_path / "custom-ca.pem"
+    ca_file.touch()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    requested_ca_files: list[str | None] = []
+    requested_ca_locations: list[dict[str, str]] = []
 
-    def create_default_context(*, cafile: str | None = None) -> ssl.SSLContext:
-        requested_ca_files.append(cafile)
+    def create_default_context(**kwargs: str) -> ssl.SSLContext:
+        requested_ca_locations.append(kwargs)
         return context
 
     monkeypatch.setattr(ssl, "create_default_context", create_default_context)
     client = Etsi014Client("https://kms.example", verify_tls=str(ca_file))
     http_client = client._client()
     try:
-        assert requested_ca_files == [str(ca_file)]
+        assert requested_ca_locations == [{"cafile": str(ca_file)}]
         assert context.verify_mode == ssl.CERT_REQUIRED
         assert context.check_hostname is True
     finally:
         http_client.close()
+
+
+def test_etsi_014_client_custom_ca_directory(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    ca_directory = tmp_path / "custom-ca-dir"
+    ca_directory.mkdir()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    requested_ca_locations: list[dict[str, str]] = []
+
+    def create_default_context(**kwargs: str) -> ssl.SSLContext:
+        requested_ca_locations.append(kwargs)
+        return context
+
+    monkeypatch.setattr(ssl, "create_default_context", create_default_context)
+    client = Etsi014Client("https://kms.example", verify_tls=str(ca_directory))
+    http_client = client._client()
+    try:
+        assert requested_ca_locations == [{"capath": str(ca_directory)}]
+        assert context.verify_mode == ssl.CERT_REQUIRED
+        assert context.check_hostname is True
+    finally:
+        http_client.close()
+
+
+def test_etsi_014_client_preserves_httpx_default_trust_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    client_options: dict[str, object] = {}
+
+    def create_client(**kwargs: object) -> None:
+        client_options.update(kwargs)
+
+    monkeypatch.setattr("quantumguard.crypto_core.httpx.Client", create_client)
+    client = Etsi014Client("https://kms.example")
+
+    assert client._client() is None
+    assert client_options["verify"] is True
 
 
 def test_etsi_014_client_fails_closed_if_tls_setting_changes() -> None:

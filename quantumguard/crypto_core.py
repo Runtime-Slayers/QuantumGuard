@@ -24,6 +24,7 @@ import contextlib
 import hashlib
 import hmac
 import math
+import os
 import secrets
 import ssl
 import struct
@@ -478,12 +479,10 @@ class Etsi014Client(KeyProvider):
 
     def _client(self) -> httpx.Client:
         if isinstance(self.verify_tls, str):
-            ssl_ctx: ssl.SSLContext | bool = ssl.create_default_context(cafile=self.verify_tls)
+            ca_location = "capath" if os.path.isdir(self.verify_tls) else "cafile"
+            ssl_ctx: ssl.SSLContext | bool = ssl.create_default_context(**{ca_location: self.verify_tls})
         elif self.verify_tls is True:
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = True
-            ctx.verify_mode = ssl.CERT_REQUIRED
-            ssl_ctx = ctx
+            ssl_ctx = True
         elif self._allow_insecure_http:
             ssl_ctx = False
         else:
