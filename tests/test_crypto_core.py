@@ -303,6 +303,34 @@ def test_wegman_carter_mac() -> None:
     mac = WegmanCarterMAC(os.urandom(32))
     tag0 = mac.tag(b"control-ack", seq=0)
     assert len(tag0) == 16
-    assert mac.verify(b"control-ack", seq=0, mac_tag=tag0) is True
     assert mac.verify(b"control-ack", seq=1, mac_tag=tag0) is False
     assert mac.verify(b"tampered", seq=0, mac_tag=tag0) is False
+    # Failed verify probes must NOT block subsequent legitimate verification for seq=0
+    assert mac.verify(b"control-ack", seq=0, mac_tag=tag0) is True
+    # Replayed successful verify for seq=0 must be rejected
+    assert mac.verify(b"control-ack", seq=0, mac_tag=tag0) is False
+
+
+def test_wegman_carter_mac_hardening_guards() -> None:
+    # Degenerate zero polynomial key H=0 rejected
+    with pytest.raises(CryptoEngineError, match="degenerate zero polynomial key"):
+        WegmanCarterMAC(b"\x00" * 16 + os.urandom(16))
+
+    mac = WegmanCarterMAC(b"\x01" + os.urandom(31))
+    # Out-of-range seq rejected in both tag() and verify()
+    for bad_seq in (-1, 1 << 64):
+        with pytest.raises(CryptoEngineError, match="sequence number out of range"):
+            mac.tag(b"msg", seq=bad_seq)
+        with pytest.raises(CryptoEngineError, match="sequence number out of range"):
+            mac.verify(b"msg", seq=bad_seq, mac_tag=b"\x00" * 16)
+
+    # Reusing seq in tag() on the same instance raises CryptoEngineError
+    good_tag = mac.tag(b"launch-order-1", seq=42)
+    with pytest.raises(CryptoEngineError, match="OTP sequence number reused"):
+        mac.tag(b"launch-order-2", seq=42)
+
+    # Failed verify does not DoS valid verify; second valid verify is blocked as replay
+    bad_tag = bytes([good_tag[0] ^ 0xFF]) + good_tag[1:]
+    assert mac.verify(b"launch-order-1", seq=42, mac_tag=bad_tag) is False
+    assert mac.verify(b"launch-order-1", seq=42, mac_tag=good_tag) is True
+    assert mac.verify(b"launch-order-1", seq=42, mac_tag=good_tag) is False

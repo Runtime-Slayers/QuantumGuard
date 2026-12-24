@@ -586,7 +586,11 @@ class WegmanCarterMAC:
         if len(key_bytes) < 32:
             raise CryptoEngineError("WegmanCarterMAC requires at least 32 key bytes")
         self._h_key = int.from_bytes(key_bytes[:16], "big")
+        if self._h_key == 0:
+            raise CryptoEngineError("WegmanCarterMAC rejected degenerate zero polynomial key H=0")
         self._pad_seed = key_bytes[16:32]
+        self._signed_seqs: set[int] = set()
+        self._verified_seqs: set[int] = set()
 
     def _one_time_pad(self, seq: int) -> int:
         pad = HKDF(
@@ -597,7 +601,9 @@ class WegmanCarterMAC:
         ).derive(self._pad_seed)
         return int.from_bytes(pad, "big")
 
-    def tag(self, data: bytes, seq: int) -> bytes:
+    def _compute_tag(self, data: bytes, seq: int) -> bytes:
+        if seq < 0 or seq >= (1 << 64):
+            raise CryptoEngineError(f"WegmanCarterMAC sequence number out of range: {seq}")
         acc = 0
         padded = data + (b"\x00" * ((16 - len(data) % 16) % 16))
         for off in range(0, len(padded), 16):
@@ -608,9 +614,21 @@ class WegmanCarterMAC:
         final_tag = acc ^ self._one_time_pad(seq)
         return final_tag.to_bytes(16, "big")
 
+    def tag(self, data: bytes, seq: int) -> bytes:
+        if seq in self._signed_seqs:
+            raise CryptoEngineError(f"WegmanCarterMAC OTP sequence number reused: {seq}")
+        mac_tag = self._compute_tag(data, seq)
+        self._signed_seqs.add(seq)
+        return mac_tag
+
     def verify(self, data: bytes, seq: int, mac_tag: bytes) -> bool:
-        expected = self.tag(data, seq)
-        return hmac.compare_digest(expected, mac_tag)
+        if seq in self._verified_seqs:
+            return False
+        expected = self._compute_tag(data, seq)
+        matched = hmac.compare_digest(expected, mac_tag)
+        if matched:
+            self._verified_seqs.add(seq)
+        return matched
 
 
 @dataclass
