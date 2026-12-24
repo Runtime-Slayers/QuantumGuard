@@ -334,3 +334,59 @@ def test_wegman_carter_mac_hardening_guards() -> None:
     assert mac.verify(b"launch-order-1", seq=42, mac_tag=bad_tag) is False
     assert mac.verify(b"launch-order-1", seq=42, mac_tag=good_tag) is True
     assert mac.verify(b"launch-order-1", seq=42, mac_tag=good_tag) is False
+
+
+def test_wegman_carter_mac_key_scoped_and_concurrent_guards() -> None:
+    import concurrent.futures
+
+    shared_key = b"\x02" + os.urandom(31)
+    mac_a = WegmanCarterMAC(shared_key)
+    mac_b = WegmanCarterMAC(shared_key)
+
+    # Instance A signs seq=0; Instance B (same key) can verify once, cannot re-sign or replay
+    t0 = mac_a.tag(b"frame-a", seq=0)
+    with pytest.raises(CryptoEngineError, match="OTP sequence number reused"):
+        mac_b.tag(b"frame-b", seq=0)
+    assert mac_b.verify(b"frame-a", seq=0, mac_tag=t0) is True
+    assert mac_a.verify(b"frame-a", seq=0, mac_tag=t0) is False
+
+    # AES256GCMChannel.new_control_mac() caches per-epoch instance and rotates on ratchet()
+    ch = AES256GCMChannel(
+        role="client",
+        suite_id=CNSA2_SUITE_HYBRID_QKD,
+        qkd_key_id="kid-cache",
+        tx_key=os.urandom(32),
+        rx_key=os.urandom(32),
+        mac_key=b"\x03" + os.urandom(31),
+    )
+    m1 = ch.new_control_mac()
+    m2 = ch.new_control_mac()
+    assert m1 is m2
+    ctag = m1.tag(b"ctrl-0", seq=0)
+    with pytest.raises(CryptoEngineError, match="OTP sequence number reused"):
+        m2.tag(b"ctrl-0-dup", seq=0)
+    assert m2.verify(b"ctrl-0", seq=0, mac_tag=ctag) is True
+    assert m1.verify(b"ctrl-0", seq=0, mac_tag=ctag) is False
+
+    ch.ratchet()
+    m3 = ch.new_control_mac()
+    assert m3 is not m1
+    assert len(m3.tag(b"ctrl-new-epoch", seq=0)) == 16
+
+    # Concurrent tag() and verify() on same seq: exactly one winner each
+    def try_tag(_: int) -> bool:
+        try:
+            mac_a.tag(b"race", seq=77)
+            return True
+        except CryptoEngineError:
+            return False
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        tag_wins = sum(ex.map(try_tag, range(16)))
+    assert tag_wins == 1
+
+    race_mac = WegmanCarterMAC(b"\x04" + os.urandom(31))
+    race_tag = race_mac.tag(b"race-v", seq=9)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        verify_wins = sum(ex.map(lambda _: race_mac.verify(b"race-v", seq=9, mac_tag=race_tag), range(16)))
+    assert verify_wins == 1

@@ -3,7 +3,7 @@
 This report archives the verified outputs of the independent 9-phase cryptographic evaluation harness (`seed = 0xDEADBEEF`) executed across **Windows 11 (`Python 3.13.3`, `cryptography 50.0.0`, `OpenSSL 4.0.1`, `MSYS2 UCRT64 GCC 16.2.0`)** and **Linux Docker (`ubuntu:24.04`, `GCC 13.3.0`, `Clang 18.1.3`, `Valgrind 3.22.0`, `OpenSSL 3.0.13`, `Dieharder 3.31.1`, `PractRand 0.95`)**, together with the `v0.2.2` hardening fixes applied to `WegmanCarterMAC`.
 
 > **Verdict Summary**
-> - **`WegmanCarterMAC` (`quantumguard/crypto_core.py`):** **CONDITIONAL PASS — `TIER 2`** (Information-Theoretic $\varepsilon$-$\text{ASU}_2$ polynomial MAC with unique `seq` OTP and non-zero `H`). Prior to `v0.2.2`, misuse modes (`H = 0` or reused `seq`) fell to **`TIER 0`**; `v0.2.2` now enforces `H != 0`, `0 <= seq < 2**64`, and single-use `seq` replay tracking in code.
+> - **`WegmanCarterMAC` (`quantumguard/crypto_core.py`):** **CONDITIONAL PASS — `TIER 2`** (`GF(2^128)` polynomial $\varepsilon$-$\text{ASU}_2$ universal hash masked by a computational `HKDF-SHA384` PRF pad derived from a 16-byte `_pad_seed`; the classical information-theoretic bound $\varepsilon \le L/2^{128}$ applies only to a truly uniform one-time pad, whereas here pad unpredictability rests on the `HKDF-SHA384` PRF assumption and unique `seq`). Prior to `v0.2.2`, misuse modes (`H = 0` or reused `seq`) fell to **`TIER 0`**; `v0.2.2` now enforces `H != 0`, `0 <= seq < 2**64`, and thread-safe key-scoped single-use `seq` tracking in code.
 > - **`AES256GCMChannel` (`quantumguard/crypto_core.py`):** **`TIER 3`** (standard `OpenSSL 4.0.1` `AES-256-GCM` AEAD wrapper with directional AAD and monotonic `(epoch, seq)` nonces).
 
 ---
@@ -42,4 +42,4 @@ To eliminate the `TIER 0` misuse modes discovered during evaluation without brea
 
 ## 3. Honest Coverage Boundaries
 
-Not executed in the Docker container: `Clang MSan` (`libclang_rt.msan-x86_64.a` absent from Ubuntu 24.04 `clang-18` default package), `TestU01` (`libtestu01-0-dev` absent from default Ubuntu 24.04 apt repos), and `SMHasher3` (not built in image). Note also that `WegmanCarterMAC` is strictly restricted to low-volume QKD control-plane frames; bulk data always uses hardware-accelerated `AES-256-GCM`.
+Not executed in the Docker container: `Clang MSan` (`libclang_rt.msan-x86_64.a` absent from Ubuntu 24.04 `clang-18` default package), `TestU01` (`libtestu01-0-dev` absent from default Ubuntu 24.04 apt repos), and `SMHasher3` (not built in image). Note also that `WegmanCarterMAC` is strictly restricted to low-volume QKD control-plane frames; bulk data uses `AES-256-GCM` via OpenSSL without enforcing hardware acceleration (throughput figures of `1,752.14 MB/s` @ 64 KB via OpenSSL `4.0.1` and `2,812.49 MB/s` via Linux C `EVP` apply to hosts with AES hardware acceleration, whereas software-only paths without acceleration measured `148.19 MB/s` and `126.13 MB/s`, respectively).
