@@ -1,5 +1,24 @@
 # QuantumGuard (`quantumguard-cnsa2` v0.2.2)
 
+<!-- STANDARDS_BADGES_START -->
+[![CI](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/ci.yml/badge.svg)](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/codeql.yml/badge.svg)](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/codeql.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Runtime-Slayers/QuantumGuard/badge)](https://scorecard.dev/viewer/?uri=github.com/Runtime-Slayers/QuantumGuard)
+[![fair-software.eu (5/5)](https://img.shields.io/badge/fair--software.eu-%E2%97%8F%20%20%E2%97%8F%20%20%E2%97%8F%20%20%E2%97%8F%20%20%E2%97%8F-green)](https://fair-software.eu)
+[![REUSE status](https://api.reuse.software/badge/github.com/Runtime-Slayers/QuantumGuard)](https://api.reuse.software/info/github.com/Runtime-Slayers/QuantumGuard)
+[![codecov](https://codecov.io/gh/Runtime-Slayers/QuantumGuard/graph/badge.svg)](https://codecov.io/gh/Runtime-Slayers/QuantumGuard)
+[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
+[![PyPI version](https://img.shields.io/pypi/v/quantumguard-cnsa2)](https://pypi.org/project/quantumguard-cnsa2/)
+<!-- ZENODO_DOI_BADGE -->
+<!-- SWHID_BADGE -->
+<!-- RRID_BADGE -->
+<!-- BIOTOOLS_BADGE -->
+<!-- OSF_BADGE -->
+<!-- OPENSSF_BEST_PRACTICES_BADGE -->
+<!-- READTHEDOCS_BADGE -->
+<!-- PREPRINT_OR_JOSS_BADGE -->
+<!-- STANDARDS_BADGES_END -->
+
 [![PyPI version](https://img.shields.io/pypi/v/quantumguard-cnsa2.svg)](https://pypi.org/project/quantumguard-cnsa2/)
 [![CI & Tamarin Verification](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/ci.yml/badge.svg)](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/ci.yml)
 [![CNSA 2.0 CBOM Gate](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/quantumguard-cbom.yml/badge.svg)](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/quantumguard-cbom.yml)
