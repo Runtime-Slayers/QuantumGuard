@@ -82,6 +82,7 @@ quantumguard = "quantumguard.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["quantumguard*"]
+exclude = ["crypto_eval_suite*", "video_studio*", "notebooklm_pack*", "media*"]
 
 [tool.setuptools.package-data]
 quantumguard = ["py.typed"]

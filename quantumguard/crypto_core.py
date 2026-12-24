@@ -19,7 +19,7 @@ import abc
 import asyncio
 import base64
 import binascii
-from collections import deque
+from collections import OrderedDict, deque
 import contextlib
 import hashlib
 import hmac
@@ -576,17 +576,54 @@ def _gf128_mul(x: int, y: int) -> int:
     return z
 
 
-class WegmanCarterMAC:
-    """Information-theoretically secure epsilon-ASU2 Wegman-Carter polynomial MAC over GF(2^128).
+@dataclass
+class _KeySeqState:
+    """Thread-safe per-key sequence tracker shared across WegmanCarterMAC instances."""
 
-    Evaluates Poly(H, M) XOR pad_k, matching De Lazzari et al. (2026) control-plane auth.
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    signed_seqs: set[int] = field(default_factory=set)
+    verified_seqs: set[int] = field(default_factory=set)
+
+
+_WC_MAX_TRACKED_KEYS = 4096
+_WC_REGISTRY_LOCK = threading.Lock()
+_WC_KEY_SEQ_REGISTRY: OrderedDict[bytes, _KeySeqState] = OrderedDict()
+
+
+def _get_wc_seq_state(key_bytes: bytes) -> _KeySeqState:
+    key_id = hashlib.sha384(b"QuantumGuard-WC-SeqState|" + key_bytes[:32]).digest()
+    with _WC_REGISTRY_LOCK:
+        state = _WC_KEY_SEQ_REGISTRY.get(key_id)
+        if state is None:
+            if len(_WC_KEY_SEQ_REGISTRY) >= _WC_MAX_TRACKED_KEYS:
+                _WC_KEY_SEQ_REGISTRY.popitem(last=False)
+            state = _KeySeqState()
+            _WC_KEY_SEQ_REGISTRY[key_id] = state
+        else:
+            _WC_KEY_SEQ_REGISTRY.move_to_end(key_id)
+        return state
+
+
+class WegmanCarterMAC:
+    """GF(2^128) epsilon-ASU2 polynomial MAC masked by a computational HKDF-SHA384 PRF pad.
+
+    Evaluates Poly(H, M) XOR HKDF-SHA384(pad_seed, seq), matching De Lazzari et al. (2026)
+    control-plane framing. The classical information-theoretic bound (eps <= L/2^128) applies
+    only to a truly uniform one-time pad; with HKDF-SHA384, pad unpredictability relies on the
+    PRF assumption and strict single-use seq enforcement scoped to the key lifecycle.
     """
 
     def __init__(self, key_bytes: bytes) -> None:
         if len(key_bytes) < 32:
             raise CryptoEngineError("WegmanCarterMAC requires at least 32 key bytes")
         self._h_key = int.from_bytes(key_bytes[:16], "big")
+        if self._h_key == 0:
+            raise CryptoEngineError("WegmanCarterMAC rejected degenerate zero polynomial key H=0")
         self._pad_seed = key_bytes[16:32]
+        state = _get_wc_seq_state(key_bytes)
+        self._lock = state.lock
+        self._signed_seqs = state.signed_seqs
+        self._verified_seqs = state.verified_seqs
 
     def _one_time_pad(self, seq: int) -> int:
         pad = HKDF(
@@ -597,7 +634,9 @@ class WegmanCarterMAC:
         ).derive(self._pad_seed)
         return int.from_bytes(pad, "big")
 
-    def tag(self, data: bytes, seq: int) -> bytes:
+    def _compute_tag(self, data: bytes, seq: int) -> bytes:
+        if seq < 0 or seq >= (1 << 64):
+            raise CryptoEngineError(f"WegmanCarterMAC sequence number out of range: {seq}")
         acc = 0
         padded = data + (b"\x00" * ((16 - len(data) % 16) % 16))
         for off in range(0, len(padded), 16):
@@ -608,9 +647,23 @@ class WegmanCarterMAC:
         final_tag = acc ^ self._one_time_pad(seq)
         return final_tag.to_bytes(16, "big")
 
+    def tag(self, data: bytes, seq: int) -> bytes:
+        with self._lock:
+            if seq in self._signed_seqs:
+                raise CryptoEngineError(f"WegmanCarterMAC OTP sequence number reused: {seq}")
+            mac_tag = self._compute_tag(data, seq)
+            self._signed_seqs.add(seq)
+            return mac_tag
+
     def verify(self, data: bytes, seq: int, mac_tag: bytes) -> bool:
-        expected = self.tag(data, seq)
-        return hmac.compare_digest(expected, mac_tag)
+        with self._lock:
+            if seq in self._verified_seqs:
+                return False
+            expected = self._compute_tag(data, seq)
+            matched = hmac.compare_digest(expected, mac_tag)
+            if matched:
+                self._verified_seqs.add(seq)
+            return matched
 
 
 @dataclass
@@ -759,6 +812,7 @@ class AES256GCMChannel:
     _rx_cipher: AESGCM = field(init=False, repr=False)
     _tx_aad_prefix: bytes = field(init=False, repr=False)
     _rx_aad_prefix: bytes = field(init=False, repr=False)
+    _control_mac: WegmanCarterMAC | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self._tx_cipher = AESGCM(self.tx_key)
@@ -850,13 +904,17 @@ class AES256GCMChannel:
             self.mac_key = next_mac
             self._tx_cipher = AESGCM(next_tx)
             self._rx_cipher = AESGCM(next_rx)
+            self._control_mac = None
             self.epoch = next_epoch
             self.tx_seq = 0
             self.rx_seq = 0
             return self.epoch
 
     def new_control_mac(self) -> WegmanCarterMAC:
-        return WegmanCarterMAC(self.mac_key)
+        with self._tx_lock:
+            if self._control_mac is None:
+                self._control_mac = WegmanCarterMAC(self.mac_key)
+            return self._control_mac
 
 
 def generate_random_nonce(nbytes: int = 32) -> bytes:
