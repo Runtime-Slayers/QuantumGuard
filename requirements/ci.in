@@ -1,0 +1,28 @@
+# Full CI dependency set: build + runtime + dev + bench + exact CI pins.
+setuptools>=68.0
+wheel
+build==1.5.0
+twine==7.0.0
+# Runtime
+cryptography>=50.0.0
+fastapi>=0.165.1
+starlette>=1.10.0
+anyio>=4.16.0
+uvicorn>=0.30.0
+httpx>=0.27.0
+pydantic>=2.8.0
+rich>=13.0.0
+# Dev + Bench (matching pyproject.toml [project.optional-dependencies])
+pytest==9.1.1
+pytest-cov==7.1.0
+pytest-timeout>=2.3.0
+bandit>=1.7.0
+ruff>=0.15.0
+pip-audit>=2.10.0
+hypothesis==6.170.28
+schemathesis>=4.30.0
+numpy>=2.0.0
+scipy>=1.14.0
+stim>=1.14.0
+pymatching>=2.2.0
+ldpc>=2.3.0

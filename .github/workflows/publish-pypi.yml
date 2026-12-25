@@ -36,8 +36,8 @@ jobs:
 
       - name: Install build tooling & runtime package
         run: |
-          pip install --no-cache-dir "build==1.5.0" "twine==7.0.0"
-          pip install --no-cache-dir -e ".[dev,bench]"
+          python -m pip install --no-cache-dir --require-hashes -r requirements/ci.lock.txt
+          python -m pip install --no-cache-dir --no-deps --no-build-isolation -e .
 
       - name: Run full assurance tests & CBOM gate before package release
         run: |
@@ -48,7 +48,7 @@ jobs:
 
       - name: Build distribution wheel and sdist
         run: |
-          python -m build
+          python -m build --no-isolation
           python -m twine check dist/*
 
       - name: Upload built distributions

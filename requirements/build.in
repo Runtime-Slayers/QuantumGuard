@@ -1,0 +1,5 @@
+# Build & release verification tooling + PEP 517 backend for `--no-build-isolation`.
+setuptools>=68.0
+wheel
+build==1.5.0
+twine==7.0.0

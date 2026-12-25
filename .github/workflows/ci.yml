@@ -27,7 +27,8 @@ jobs:
 
       - name: Install package with dev and benchmark extras
         run: |
-          pip install --no-cache-dir -e ".[dev,bench]" "pytest-cov==7.1.0"
+          python -m pip install --no-cache-dir --require-hashes -r requirements/ci.lock.txt
+          python -m pip install --no-cache-dir --no-deps --no-build-isolation -e .
 
       - name: Run full pytest suite with separate statement (>=90%) and branch (>=80%) gates
         env:
@@ -50,11 +51,10 @@ jobs:
 
       - name: Verify reproducible wheel build (SOURCE_DATE_EPOCH)
         run: |
-          pip install --no-cache-dir "build==1.5.0"
           export SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"
           export PYTHONHASHSEED=0
-          python -m build --wheel --outdir dist-a/
-          python -m build --wheel --outdir dist-b/
+          python -m build --no-isolation --wheel --outdir dist-a/
+          python -m build --no-isolation --wheel --outdir dist-b/
           test "$(sha256sum dist-a/*.whl | awk '{print $1}')" = "$(sha256sum dist-b/*.whl | awk '{print $1}')"
           rm -rf dist-a dist-b
 
@@ -116,7 +116,8 @@ jobs:
 
       - name: Install pinned fuzzing dependencies
         run: |
-          pip install --no-cache-dir -e ".[dev]" "hypothesis==6.170.28" "pytest==9.1.1"
+          python -m pip install --no-cache-dir --require-hashes -r requirements/ci.lock.txt
+          python -m pip install --no-cache-dir --no-deps --no-build-isolation -e .
 
       - name: Run Hypothesis property fuzzing on crypto_core, guard & tunnel
         run: |
