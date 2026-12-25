@@ -29,7 +29,7 @@ jobs:
 
       - name: Install pinned build & verification tools
         run: |
-          pip install --no-cache-dir "build==1.5.0" "twine==7.0.0"
+          python -m pip install --no-cache-dir --require-hashes -r requirements/build.lock.txt
 
       - name: Install Cosign for keyless Sigstore release signing
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -38,7 +38,7 @@ jobs:
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"
           export PYTHONHASHSEED=0
-          python -m build --no-isolation --outdir dist/ || python -m build --outdir dist/
+          python -m build --no-isolation --outdir dist/
           python -m twine check dist/*
           (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt

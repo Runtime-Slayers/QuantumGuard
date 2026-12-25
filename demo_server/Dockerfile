@@ -36,7 +36,8 @@ WORKDIR /app
 # quantumguard-cnsa2 distribution, then strip build leftovers.
 COPY . /app
 
-RUN pip install --no-cache-dir . "uvicorn==0.47.0" \
+RUN python -m pip install --no-cache-dir --require-hashes -r requirements/demo.lock.txt \
+    && python -m pip install --no-cache-dir --no-deps --no-build-isolation . \
     && find /app -type d \( -name '__pycache__' -o -name '.pytest_cache' -o -name '.mypy_cache' \) -prune -exec rm -rf {} + 2>/dev/null || true
 
 USER appuser

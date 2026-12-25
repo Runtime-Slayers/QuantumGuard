@@ -26,7 +26,8 @@ jobs:
 
       - name: Install QuantumGuard
         run: |
-          pip install --no-cache-dir -e .
+          python -m pip install --no-cache-dir --require-hashes -r requirements/runtime.lock.txt
+          python -m pip install --no-cache-dir --no-deps --no-build-isolation -e .
 
       - name: Verify FIPS 203/204 Cryptographic Primitives & Run CBOM Gate
         run: |
