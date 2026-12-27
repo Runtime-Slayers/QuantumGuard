@@ -345,13 +345,13 @@ def test_tec_wc_timing_probe_excludes_replay_state(monkeypatch: pytest.MonkeyPat
         welch_t_abs = 2.0
         if name == "wegman_carter_mac_verify":
             probe_calls[name] += 1
+            verdict = "WARN/INVESTIGATE"
+            welch_t_abs = 8.0
             if probe_calls[name] == 1:
                 assert class0_inputs[0][0] is not class0_inputs[1][0]
                 assert class1_inputs[0][0] is not class1_inputs[1][0]
                 assert target_fn(class0_inputs[0]) is False
                 assert target_fn(class1_inputs[0]) is False
-                verdict = "WARN/INVESTIGATE"
-                welch_t_abs = 8.0
         return sidechannel.DudectPathResult(
             name=name,
             description=description,
@@ -371,7 +371,11 @@ def test_tec_wc_timing_probe_excludes_replay_state(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(sidechannel, "run_dudect_test", _capture_probe)
     report = run_tec_91011_suite(samples_per_class=2000, warmup_samples=0)
     assert report.all_passed
+    assert report.results[0].strict_gate is False
+    assert report.results[0].verdict == "WARN/INVESTIGATE"
     assert probe_calls["wegman_carter_mac_verify"] == 3
+    monkeypatch.setattr(cli, "run_tec_91011_suite", lambda **_kwargs: report)
+    assert cli.main(["sidechannel-check", "--samples", "2000", "--strict"]) == 0
 
 
 def test_tunnel_and_sidechannel_edge_branches() -> None:

@@ -24,7 +24,7 @@
 | **Harvest-Now-Decrypt-Later (CRQC)** | Hybrid `RFC 10024` `SecP384r1MLKEM1024` (`1665 B`) + `ETSI GS QKD 014` mixed via transcript-bound `HKDF-SHA384` | `quantumguard/crypto_core.py` |
 | **Algorithm Downgrade & Key-Swap Attacks** | Rejects legacy curves/suites, stripped key shares (`< 1665 B`), forged `ML-DSA-87` signatures, and `qkd_key_id` swaps/replays (`PP-26-4956`) | `quantumguard/guard.py` |
 | **Pre-Auth Memory DoS & Asymmetric Aborts** | `64 KiB` pre-auth frame ceiling (`PRE_AUTH_MAX_FRAME_BYTES`) + `CLIENT_FINISH` / `SERVER_COMMIT_ACK` commitment barrier before `AppData` | `quantumguard/tunnel.py` |
-| **Timing Side Channels (`TEC 91011:2026`)** | Branchless `GF(2^128)` `WegmanCarterMAC`, `hmac.compare_digest` key comparison, constant-time `ML-KEM-1024` implicit rejection + statistical `dudect` verifier | `quantumguard/sidechannel.py` |
+| **Timing Side Channels (`TEC 91011:2026`)** | Full-sample `dudect` strict gates for the firewall key-ID comparison and native `ML-KEM-1024`; the pure-Python `WegmanCarterMAC` timing result is diagnostic-only because CPython big-int math is not guaranteed constant-time | `quantumguard/sidechannel.py` |
 | **Classical-EC Compromise in Symbolic Analysis** | Dolev-Yao Tamarin model proving `session_key_secrecy` even when classical `ECDH P-384` ephemeral scalars leak | `formal/quantumguard_handshake.spthy` |
 | **Legacy Cryptography Sprawl in CI/CD** | AST + multi-language CBOM scanner failing CI (`exit 1`) on prohibited standalone classical crypto and emitting CycloneDX v1.6 JSON | `quantumguard/cbom_scanner.py` |
 
@@ -73,7 +73,7 @@ flowchart LR
 
 6. **Non-AI Cryptographic Assurance Stack (`tests/test_wycheproof_and_kat.py`, `quantumguard/sidechannel.py`, `formal/`)**
    - **Project Wycheproof v1 + NIST ACVP KATs (`tests/vectors/`)**: SHA-256 verified official JSON suites (`316` AES-GCM, `1,047` P-384 ECDH, `83` HKDF-SHA-384, `25`/`55` FIPS 203 ML-KEM-1024 KeyGen/encapDecap, `25`/`60` FIPS 204 ML-DSA-87 KeyGen/SigVer) plus FIPS 203 implicit rejection and 1-bit signature flip tests
-   - **TEC 91011:2026 / `dudect` Timing Detector (`quantumguard sidechannel-check`)**: `time.perf_counter_ns()` interleaved Class 0/1 Welch's t-test harness with pooled 5%–95% outlier cropping across `WegmanCarterMAC.verify`, `HandshakeFirewall.constant_time_key_id_equal`, and `ML-KEM-1024` decapsulation (`|t| < 4.5` pass threshold) + in-place mutable buffer scrubber `zeroize_bytes`
+   - **TEC 91011:2026 / `dudect` Timing Detector (`quantumguard sidechannel-check`)**: interleaved Class 0/1 tests use the full-sample Welch statistic for strict `|t| < 4.5` gating, with pooled 5%–95% cropping as a diagnostic and independent confirmation of findings. The pure-Python `WegmanCarterMAC` result is diagnostic-only because CPython big-int math is not guaranteed constant-time; the firewall key-ID comparison and ML-KEM decapsulation are strict-gated.
    - **Tamarin Prover Symbolic Model (`formal/quantumguard_handshake.spthy`)**: Dolev-Yao + classical CRQC ECDH P-384 oracle model with 4 formal lemmas (`executable`, `session_key_secrecy`, injective `mutual_authentication`, `commit_barrier_consistency`), wired into Ubuntu 24.04 GitHub Actions CI
 
 7. **Space QKD & Erasure-Aware QEC Benchmark (`benchmarks/satqkd_erasure_bench.py`)**

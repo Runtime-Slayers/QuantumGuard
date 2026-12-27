@@ -8,7 +8,7 @@
 | `quantumguard/guard.py` | Active NSA `PP-26-4956` downgrade, replay, Dependent-Key swap, and asymmetric-abort firewall (`QG2B` compact binary & JSON codecs) + 1,000-attack live TCP campaign runner. |
 | `quantumguard/tunnel.py` | `asyncio` `TCP_NODELAY` encrypted proxy & tunnel (`QG2\x01`), pre-auth `64 KiB` frame ceiling (`PRE_AUTH_MAX_FRAME_BYTES`), bounded POSIX teardown (`close_writer_bounded`), `CNSA2_SUITE_PQC_ONLY` graceful fallback when no ETSI 014 KME is active. |
 | `quantumguard/cbom_scanner.py` | Python AST + multi-language regex scanner outputting **CycloneDX v1.6** JSON mapped to NSA CNSA 2.0 (`ML-KEM-512`/`768`, `RSA`, `ECC-256`, `X25519`, `MD5/SHA-1`, `TLS <= 1.2`), US EO 14412, and India CERT-In / DST CII. |
-| `quantumguard/sidechannel.py` | `TEC 91011:2026` Section 5 / `dudect`-style Welch's t-test timing harness (`|t| < 4.5`, 5%–95% pooled crop, `gc.disable()`, `time.perf_counter_ns()`). |
+| `quantumguard/sidechannel.py` | `TEC 91011:2026` Section 5 / `dudect`-style Welch's t-test timing harness (full-sample strict `|t| < 4.5`, 5%–95% pooled crop for diagnostics, independent confirmation of findings; pure-Python Wegman-Carter result is diagnostic-only because CPython big-int math is not guaranteed constant-time). |
 | `quantumguard/kme_mock.py` | Hardened FastAPI **ETSI GS QKD 014 v1.1.1** HTTP Mock KME (`status`, `enc_keys`, `dec_keys`, HTTP `410` single-use burn). |
 | `quantumguard/dashboard.py` | Pure-ASGI security middleware (`SecurityHardeningASGIMiddleware`) + interactive console UI. |
 | `quantumguard/cli.py` | `quantumguard` CLI (`serve`, `connect`, `attack-test`, `audit`, `bench`, `demo`, `kme-mock`, `sidechannel-check`). |

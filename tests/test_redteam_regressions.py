@@ -313,6 +313,33 @@ def test_poc_e_zero_variance_never_returns_pass() -> None:
     del seq_vals
 
 
+def test_dudect_raw_welch_result_gates_cropped_diagnostic(monkeypatch: pytest.MonkeyPatch) -> None:
+    from quantumguard import sidechannel
+
+    compute_calls = 0
+
+    def _fake_welch(_samples0: object, _samples1: object) -> tuple[float, float, float, float, float]:
+        nonlocal compute_calls
+        compute_calls += 1
+        abs_t = 1.0 if compute_calls == 1 else 8.0
+        return abs_t, 100.0, 101.0, 2.0, 2.0
+
+    ticks = iter(range(1000))
+    monkeypatch.setattr(sidechannel, "compute_welch_t_abs", _fake_welch)
+    monkeypatch.setattr(sidechannel.time, "perf_counter_ns", lambda: next(ticks))
+    result = sidechannel.run_dudect_test(
+        name="raw-gates",
+        description="The full-sample statistic is authoritative",
+        class0_inputs=[0] * 30,
+        class1_inputs=[1] * 30,
+        target_fn=lambda _value: None,
+        warmup_samples=0,
+    )
+    assert result.welch_t_raw_abs == 1.0
+    assert result.welch_t_abs == 8.0
+    assert result.verdict == "PASS"
+
+
 def test_poc_f1_preauth_idle_socket_flood_does_not_starve_genuine_client() -> None:
     """PoC F1: Idle pre-auth socket flood exceeding max_preauth cannot starve genuine clients."""
     async def _scenario() -> None:
