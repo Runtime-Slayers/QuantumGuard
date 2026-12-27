@@ -78,15 +78,20 @@ def test_cli_helpers_and_subcommands(tmp_path: Path, monkeypatch: pytest.MonkeyP
     with pytest.raises(ValueError, match="Expected host:port"):
         cli._parse_host_port("no-port-here")
 
-    # _build_provider paths
-    assert isinstance(cli._build_provider("http://127.0.0.1:9999", None), Etsi014Client)
+    # _build_provider paths (fail-closed defaults in v0.2.3)
+    assert isinstance(cli._build_provider("https://kms.example", None), Etsi014Client)
+    assert isinstance(cli._build_provider("http://127.0.0.1:9999", None, insecure_dev=True), Etsi014Client)
+    with pytest.raises(CryptoEngineError, match="Refusing non-HTTPS"):
+        cli._build_provider("http://127.0.0.1:9999", None)
     p_sec = cli._build_provider(None, "s" * 32)
     assert isinstance(p_sec, SimulatedLEOBB84Provider)
     monkeypatch.setenv("QUANTUMGUARD_KMS_POOL_SECRET", "e" * 32)
     assert isinstance(cli._build_provider(None, None), SimulatedLEOBB84Provider)
     monkeypatch.delenv("QUANTUMGUARD_KMS_POOL_SECRET", raising=False)
+    with pytest.raises(CryptoEngineError, match="Refusing to start without key material"):
+        cli._build_provider(None, None)
     with pytest.warns(RuntimeWarning):
-        assert isinstance(cli._build_provider(None, None), SimulatedLEOBB84Provider)
+        assert isinstance(cli._build_provider(None, None, insecure_dev=True), SimulatedLEOBB84Provider)
 
     # audit subcommand (clean + vulnerable + JSON output)
     out_cbom = tmp_path / "cbom.json"
@@ -125,7 +130,7 @@ def test_cli_helpers_and_subcommands(tmp_path: Path, monkeypatch: pytest.MonkeyP
                     raise KeyboardInterrupt
             return _Srv()
         mock_bridge.side_effect = _fake_bridge
-        assert cli.main(["connect", "--peer", "127.0.0.1:9999", "--listen", "127.0.0.1:0", "--pool-secret", "p" * 32]) == 0
+        assert cli.main(["connect", "--peer", "127.0.0.1:9999", "--listen", "127.0.0.1:0", "--pool-secret", "p" * 32, "--allow-unpinned"]) == 0
 
 
 def test_cli_connect_oneshot_against_live_server() -> None:
@@ -153,7 +158,7 @@ def test_cli_connect_oneshot_against_live_server() -> None:
     th.start()
     assert srv_ready.wait(timeout=5.0)
     try:
-        rc = cli.main(["connect", "--peer", f"127.0.0.1:{port_holder[0]}", "--pool-secret", secret, "--message", "cli-ok"])
+        rc = cli.main(["connect", "--peer", f"127.0.0.1:{port_holder[0]}", "--pool-secret", secret, "--allow-unpinned", "--message", "cli-ok"])
         assert rc == 0
     finally:
         loop_holder[0].call_soon_threadsafe(stop_ev[0].set)

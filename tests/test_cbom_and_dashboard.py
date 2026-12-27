@@ -114,7 +114,11 @@ def test_fastapi_dashboard_endpoints() -> None:
         assert hsj["ratchet_epoch_verified"] is True
         assert hsj["telemetry"]["commit_ack_verified"] is True
 
-        atk = client.post("/api/attack-test", json={"n_attacks": 60, "seed": 7})
+        atk = client.post(
+            "/api/attack-test",
+            json={"n_attacks": 60, "seed": 7},
+            headers={"X-QuantumGuard-Token": app.state.dashboard_token},
+        )
         assert atk.status_code == 200
         ak = atk.json()
         assert ak["total_attacks"] == 60
@@ -162,29 +166,38 @@ def test_satqkd_erasure_benchmark_fast_mode() -> None:
 
 def test_kme_mock_live_http_handshake_and_replay_protection() -> None:
     """Verify full CNSA 2.0 + ETSI GS QKD 014 handshake over HTTP against kme-mock and HTTP 410/404."""
-    kme = create_kme_app()
+    kme_token = "test-kme-bearer-token-v023"
+    kme = create_kme_app(auth_token=kme_token)
+    kme_headers = {"Authorization": f"Bearer {kme_token}"}
     kme_client_asgi = TestClient(kme)
 
     # 1. Verify status, enc_keys, dec_keys, HTTP 410 replay rejection & HTTP 404 unknown rejection
-    status_resp = kme_client_asgi.get("/api/v1/keys/qg-server/status")
+    status_resp = kme_client_asgi.get("/api/v1/keys/qg-server/status", headers=kme_headers)
     assert status_resp.status_code == 200
     assert status_resp.json()["slave_SAE_ID"] == "qg-server"
     assert status_resp.headers["X-Content-Type-Options"] == "nosniff"
 
-    enc_resp = kme_client_asgi.post("/api/v1/keys/qg-server/enc_keys", json={"number": 1, "size": 256})
+    enc_resp = kme_client_asgi.post(
+        "/api/v1/keys/qg-server/enc_keys", json={"number": 1, "size": 256}, headers=kme_headers
+    )
     assert enc_resp.status_code == 200
     kid = enc_resp.json()["keys"][0]["key_ID"]
 
-    dec_ok = kme_client_asgi.post("/api/v1/keys/qg-server/dec_keys", json={"key_IDs": [{"key_ID": kid}]})
+    dec_ok = kme_client_asgi.post(
+        "/api/v1/keys/qg-server/dec_keys", json={"key_IDs": [{"key_ID": kid}]}, headers=kme_headers
+    )
     assert dec_ok.status_code == 200
     assert dec_ok.json()["keys"][0]["key"] == enc_resp.json()["keys"][0]["key"]
 
-    dec_replay = kme_client_asgi.post("/api/v1/keys/qg-server/dec_keys", json={"key_IDs": [{"key_ID": kid}]})
+    dec_replay = kme_client_asgi.post(
+        "/api/v1/keys/qg-server/dec_keys", json={"key_IDs": [{"key_ID": kid}]}, headers=kme_headers
+    )
     assert dec_replay.status_code == 410
 
     dec_missing = kme_client_asgi.post(
         "/api/v1/keys/qg-server/dec_keys",
         json={"key_IDs": [{"key_ID": "00000000-0000-0000-0000-000000000001"}]},
+        headers=kme_headers,
     )
     assert dec_missing.status_code == 404
 
@@ -205,8 +218,8 @@ def test_kme_mock_live_http_handshake_and_replay_protection() -> None:
 
     async def _run_live_kme_tunnel() -> None:
         base_url = f"http://127.0.0.1:{kme_port}"
-        srv_provider = Etsi014Client(base_url=base_url)
-        cli_provider = Etsi014Client(base_url=base_url)
+        srv_provider = Etsi014Client(base_url=base_url, bearer_token=kme_token)
+        cli_provider = Etsi014Client(base_url=base_url, bearer_token=kme_token)
         tsrv = TunnelServer(host="127.0.0.1", port=0, key_provider=srv_provider)
         tport = await tsrv.start()
         try:
@@ -221,7 +234,7 @@ def test_kme_mock_live_http_handshake_and_replay_protection() -> None:
             await writer.wait_closed()
 
             # Replaying the exact same QKD key_ID against live HTTP kme-mock must fail with HTTP 410
-            with httpx.Client(base_url=base_url, timeout=5.0) as hc:
+            with httpx.Client(base_url=base_url, timeout=5.0, headers=kme_headers) as hc:
                 rep = hc.post(
                     "/api/v1/keys/qg-server/dec_keys",
                     json={"key_IDs": [{"key_ID": tel.qkd_key_id}]},

@@ -121,6 +121,90 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
         self.has_mlkem1024 = False
         self.has_mldsa87 = False
         self.aliases: dict[str, str] = {}
+        self.key_bit_lengths: dict[str, int] = {}
+
+    def _infer_key_bits(self, expr: ast.AST | None) -> int | None:
+        if expr is None:
+            return None
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, (bytes, bytearray)):
+            return len(expr.value) * 8
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mult):
+            if isinstance(expr.left, ast.Constant) and isinstance(expr.left.value, (bytes, bytearray)) and isinstance(expr.right, ast.Constant) and isinstance(expr.right.value, int):
+                return len(expr.left.value) * expr.right.value * 8
+            if isinstance(expr.right, ast.Constant) and isinstance(expr.right.value, (bytes, bytearray)) and isinstance(expr.left, ast.Constant) and isinstance(expr.left.value, int):
+                return len(expr.right.value) * expr.left.value * 8
+        if isinstance(expr, ast.Name):
+            return self.key_bit_lengths.get(expr.id)
+        if isinstance(expr, ast.Attribute):
+            return self.key_bit_lengths.get(_attr_chain(expr)) or self.key_bit_lengths.get(expr.attr)
+        if isinstance(expr, ast.Subscript):
+            # Support slices like okm[:32], okm[32:64]
+            sl = expr.slice
+            if isinstance(sl, ast.Slice):
+                lo = sl.lower.value if isinstance(sl.lower, ast.Constant) and isinstance(sl.lower.value, int) else 0
+                hi = sl.upper.value if isinstance(sl.upper, ast.Constant) and isinstance(sl.upper.value, int) else None
+                if hi is not None and hi >= lo:
+                    return (hi - lo) * 8
+        if isinstance(expr, ast.Call):
+            resolved = self._resolve(_attr_chain(expr.func))
+            if resolved.endswith("AESGCM.generate_key"):
+                bits = _kw_int(expr, "bit_length", positional_idx=0)
+                return bits
+            if resolved in {"os.urandom", "secrets.token_bytes"}:
+                nbytes = _kw_int(expr, "n", positional_idx=0) or _kw_int(expr, "nbytes", positional_idx=0)
+                return nbytes * 8 if nbytes is not None else None
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr == "derive" and isinstance(expr.func.value, ast.Call):
+                inner_res = self._resolve(_attr_chain(expr.func.value.func))
+                if inner_res.endswith("HKDF"):
+                    length_b = _kw_int(expr.func.value, "length", positional_idx=1)
+                    if length_b is not None:
+                        return length_b * 8
+            if resolved.endswith("HKDF"):
+                length_b = _kw_int(expr, "length", positional_idx=1)
+                if length_b is not None:
+                    return length_b * 8
+        return None
+
+    def visit_Compare(self, node: ast.Compare) -> None:
+        # Recognize explicit runtime length guards like `len(self.tx_key) != 32`
+        if (
+            isinstance(node.left, ast.Call)
+            and _attr_chain(node.left.func) == "len"
+            and node.left.args
+            and len(node.comparators) == 1
+            and isinstance(node.comparators[0], ast.Constant)
+            and isinstance(node.comparators[0].value, int)
+            and node.comparators[0].value in (16, 24, 32)
+            and len(node.ops) == 1
+            and isinstance(node.ops[0], (ast.NotEq, ast.Eq))
+        ):
+            bits = node.comparators[0].value * 8
+            arg = node.left.args[0]
+            if isinstance(arg, ast.Name):
+                self.key_bit_lengths.setdefault(arg.id, bits)
+            elif isinstance(arg, ast.Attribute):
+                self.key_bit_lengths.setdefault(_attr_chain(arg), bits)
+                self.key_bit_lengths.setdefault(arg.attr, bits)
+        self.generic_visit(node)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        bits = self._infer_key_bits(node.value)
+        if bits is not None:
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    self.key_bit_lengths[tgt.id] = bits
+                elif isinstance(tgt, ast.Attribute):
+                    self.key_bit_lengths[_attr_chain(tgt)] = bits
+                    self.key_bit_lengths[tgt.attr] = bits
+        self.generic_visit(node)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if node.value is not None:
+            bits = self._infer_key_bits(node.value)
+            if bits is not None and isinstance(node.target, ast.Name):
+                self.key_bit_lengths[node.target.id] = bits
+        self.generic_visit(node)
+        self.aliases: dict[str, str] = {}
 
     def _snippet(self, lineno: int) -> str:
         if 1 <= lineno <= len(self.source_lines):
@@ -304,11 +388,34 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
                     "P-384 allowed as RFC 10024 SecP384r1MLKEM1024 hybrid component or temporary PP-26-4956 stopgap.",
                     "QG-ECC-384",
                 )
-        # Broken hashes & symmetric ciphers
-        elif resolved in {"hashlib.md5", "hashlib.sha1"} or resolved.endswith(("hashes.MD5", "hashes.SHA1")):
+        # Broken hashes & symmetric ciphers (including hashlib.new / getattr evasions)
+        elif (
+            resolved in {"hashlib.md5", "hashlib.sha1"}
+            or resolved.endswith(("hashes.MD5", "hashes.SHA1"))
+            or (
+                resolved == "hashlib.new"
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+                and node.args[0].value.lower().replace("-", "") in {"md5", "sha1"}
+            )
+            or (
+                raw_chain == "getattr"
+                and len(node.args) >= 2
+                and self._resolve(_attr_chain(node.args[0])) == "hashlib"
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+                and node.args[1].value.lower().replace("-", "") in {"md5", "sha1"}
+            )
+        ):
             used_for_sec = _kw_bool(node, "usedforsecurity")
             if used_for_sec is not False:
-                alg = "MD5" if "md5" in resolved.lower() else "SHA-1"
+                hint = resolved.lower()
+                if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    hint += " " + node.args[0].value.lower()
+                if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+                    hint += " " + node.args[1].value.lower()
+                alg = "MD5" if "md5" in hint else "SHA-1"
                 self._add(
                     lineno,
                     alg,
@@ -330,17 +437,82 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
                 "CNSA 2.0 compliant hash primitive.",
                 "QG-HASH-384",
             )
+        elif resolved.endswith("AESGCM.generate_key"):
+            bits = _kw_int(node, "bit_length", positional_idx=0)
+            if bits in (128, 192):
+                self._add(
+                    lineno,
+                    f"AES-{bits}-GCM",
+                    "ae",
+                    "HIGH",
+                    False,
+                    0,
+                    f"AES-{bits}-GCM is below the CNSA 2.0 256-bit symmetric floor; use AES-256-GCM (bit_length=256).",
+                    f"QG-SYM-{bits}",
+                )
+            elif bits == 256:
+                self._add(
+                    lineno,
+                    "AES-256-GCM",
+                    "ae",
+                    "INFO",
+                    True,
+                    5,
+                    "CNSA 2.0 compliant symmetric AEAD (256-bit key).",
+                    "QG-SYM-256",
+                )
+            else:
+                self._add(
+                    lineno,
+                    "AES-GCM (unverified key length)",
+                    "ae",
+                    "WARN",
+                    False,
+                    0,
+                    "AESGCM.generate_key bit_length could not be statically verified as 256 bits.",
+                    "QG-SYM-UNVERIFIED",
+                )
         elif resolved.endswith("AESGCM"):
-            self._add(
-                lineno,
-                "AES-256-GCM",
-                "ae",
-                "INFO",
-                True,
-                5,
-                "CNSA 2.0 compliant symmetric AEAD (verify 256-bit key length).",
-                "QG-SYM-256",
-            )
+            key_expr: ast.AST | None = node.args[0] if node.args else None
+            if key_expr is None:
+                for kw in node.keywords:
+                    if kw.arg == "key":
+                        key_expr = kw.value
+                        break
+            bits = self._infer_key_bits(key_expr)
+            if bits in (128, 192):
+                self._add(
+                    lineno,
+                    f"AES-{bits}-GCM",
+                    "ae",
+                    "HIGH",
+                    False,
+                    0,
+                    f"AES-{bits}-GCM is below the CNSA 2.0 256-bit symmetric floor; upgrade key to 32 bytes / 256 bits.",
+                    f"QG-SYM-{bits}",
+                )
+            elif bits == 256:
+                self._add(
+                    lineno,
+                    "AES-256-GCM",
+                    "ae",
+                    "INFO",
+                    True,
+                    5,
+                    "CNSA 2.0 compliant symmetric AEAD (256-bit key).",
+                    "QG-SYM-256",
+                )
+            else:
+                self._add(
+                    lineno,
+                    "AES-GCM (unverified key length)",
+                    "ae",
+                    "WARN",
+                    False,
+                    0,
+                    "AESGCM key length could not be statically verified as 256 bits (32 bytes).",
+                    "QG-SYM-UNVERIFIED",
+                )
         elif any(c in resolved for c in ("TripleDES", "Blowfish", "ARC4", "CAST5")):
             self._add(
                 lineno,

@@ -115,18 +115,29 @@ Use `quantumguard` (or `python -m quantumguard`):
 ### 1. Run Encrypted Tunnel Proxy
 
 ```bash
-# Terminal 1: Start CNSA 2.0 + ETSI 014 server forwarding decrypted TCP to local service 127.0.0.1:9000
-python -m quantumguard serve --listen 127.0.0.1:8443 --upstream 127.0.0.1:9000
+# Terminal 1: Generate a 32-byte pool secret, persist a server identity (mode 0600), and start server
+export QUANTUMGUARD_KMS_POOL_SECRET="hex:$(python -c 'import secrets; print(secrets.token_hex(32))')"
+python -m quantumguard serve --listen 127.0.0.1:8443 --upstream 127.0.0.1:9000 --identity server.seed --init-identity
+# Note the printed 24-hex-char ML-DSA-87 fingerprint: <SERVER_FP>
 
-# Terminal 2: Open local plain TCP bridge 127.0.0.1:7000 -> encrypted tunnel -> 127.0.0.1:8443
-python -m quantumguard connect --peer 127.0.0.1:8443 --listen 127.0.0.1:7000
+# Terminal 2: Connect with the SAME pool secret and pin the server fingerprint
+export QUANTUMGUARD_KMS_POOL_SECRET="<same hex:... secret>"
+python -m quantumguard connect --peer 127.0.0.1:8443 --listen 127.0.0.1:7000 --pin <SERVER_FP>
 ```
 
 Or run a one-shot encrypted echo handshake:
 
 ```bash
-python -m quantumguard serve --listen 127.0.0.1:8443
-python -m quantumguard connect --peer 127.0.0.1:8443 --message "CNSA 2.0 telemetry test"
+export QUANTUMGUARD_KMS_POOL_SECRET="hex:$(python -c 'import secrets; print(secrets.token_hex(32))')"
+python -m quantumguard serve --listen 127.0.0.1:8443 --identity server.seed --init-identity
+python -m quantumguard connect --peer 127.0.0.1:8443 --pin <SERVER_FP> --message "CNSA 2.0 telemetry test"
+```
+
+Isolated local demo only (non-secret dev pool, unpinned — **never use over untrusted networks**):
+
+```bash
+python -m quantumguard serve --listen 127.0.0.1:8443 --insecure-dev
+python -m quantumguard connect --peer 127.0.0.1:8443 --insecure-dev --message "local demo"
 ```
 
 ### 2. Run 1,000-Attack Red-Team Downgrade Test
@@ -193,7 +204,7 @@ All metrics below were measured locally on Windows 11 (`AMD64`, `Python 3.13.3`,
 | Red-Team Firewall (`attack-test --spawn-local --count 1000`) | **`1000 / 1000` blocked in `8.55 s`** (`0` bypasses across all 6 binary vectors) |
 | CBOM Audit (`quantumguard audit .`) | **`20` files: `43` compliant assets, `0` violations (exit `0`)**; RSA-2048 fixture: exit `1` |
 | Wycheproof & NIST ACVP KATs (`test_wycheproof_and_kat.py`) | **`316` AES-GCM + `1,047` P-384 ECDH + `83` HKDF-SHA-384 + `25`/`10` FIPS 203 + `25`/`30` FIPS 204 vectors (`100% PASS`)** |
-| Timing Side-Channel (`quantumguard sidechannel-check --json`) | `TEC 91011:2026` / `dudect` (`2,500` samples/class, 5%-95% crop): `wegman_carter_mac_verify` `\|t\|=1.8944`, `firewall_qkd_key_id_compare` `\|t\|=0.0` (`raw=0.1178`), `mlkem1024_decapsulation` `\|t\|=0.3854` -> **`COMPLIANT` (`PASS`)** |
+| Timing Side-Channel (`quantumguard sidechannel-check --json`) | `TEC 91011:2026` (Test case 5, GR 2.1.18–2.1.20) / `dudect`: C-backed `mlkem1024_decapsulation` and `hmac.compare_digest` (`firewall_qkd_key_id_compare`) tested constant-time; pure-Python `_gf128_mul` (`WegmanCarterMAC`) is a reference implementation and is NOT guaranteed constant-time in CPython. Zero-variance/coarse-clock distributions report `INCONCLUSIVE`/`FAIL` (never false `PASS`). |
 | Formal Tamarin Model (`formal/quantumguard_handshake.spthy`) | **`Tamarin 1.12.0` (`Maude 3.5.1`) PASS (`22.02s`, Ubuntu 24.04 CI):** `executable` (`18 steps`), `session_key_secrecy` (`10 steps`), `mutual_authentication` (`71 steps`), `commit_barrier_consistency` (`10 steps`) — [CI Run](https://github.com/Runtime-Slayers/QuantumGuard/actions/runs/47609459438) |
 | Static & Dependency Security (`bandit`, `ruff`, `semgrep`, `pip-audit`) | `bandit`: `0` issues (`3,798` LOC, `0 #nosec`); `ruff`: `0` issues; `semgrep`: `0` findings (`156` rules / `21` targets); `pip-audit`: `0` CVEs across `40` `quantumguard` closure packages (`385` unrelated global env CVEs) |
 | Full Test & Fuzz Suite (`pytest -v`, `Hypothesis` + `Schemathesis`) | **`42 passed in 80.25s`** on Ubuntu 24.04 CI (`115.17s` local Windows; `0` failed, `0` skipped) |

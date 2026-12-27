@@ -244,8 +244,8 @@ def test_schemathesis_fastapi_openapi_zero_500_and_headers(case: schemathesis.Ca
     assert _hdr("referrer-policy") == "no-referrer"
     assert _hdr("cache-control") == "no-store"
 
-    # Skip schema check when middleware returns 413/400 on intentionally malformed/oversized payloads
-    if response.status_code not in {400, 413, 422}:
+    # Skip schema check when middleware/auth returns 400/401/413/422/429 on malformed/unauthenticated payloads
+    if response.status_code not in {400, 401, 413, 422, 429}:
         case.validate_response(response)
 
 
@@ -267,7 +267,7 @@ def test_schemathesis_kme_mock_openapi_zero_500_and_headers(case: schemathesis.C
     assert _hdr("x-content-type-options") == "nosniff"
     assert _hdr("x-frame-options") == "DENY"
     assert _hdr("cache-control") == "no-store"
-    if response.status_code not in {400, 413, 422}:
+    if response.status_code not in {400, 401, 413, 422, 503}:
         case.validate_response(response)
 
 

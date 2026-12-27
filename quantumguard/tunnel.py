@@ -6,17 +6,18 @@ QuantumGuard Encrypted Asyncio TCP Proxy & Tunnel (CNSA 2.0 + ETSI GS QKD 014).
 Wire protocol QG2\x01:
 - 0x01 CLIENT_HELLO (RFC 10024 SecP384r1MLKEM1024 client share + QKD Key_ID + ML-DSA-87 sig)
 - 0x02 SERVER_HELLO (RFC 10024 SecP384r1MLKEM1024 server share + ML-DSA-87 sig over full transcript)
-- 0x03 CLIENT_FINISH (ML-DSA-87 signature over complete CH||SH + Wegman-Carter epsilon-ASU2 MAC)
+- 0x03 CLIENT_FINISH (HMAC-SHA384 + Wegman-Carter control MAC over CH||SH)
 - 0x04 SERVER_COMMIT_ACK (Symmetric-abort barrier: MAC + server confirmation prior to APP_DATA)
 - 0x10 APP_DATA (epoch[4B] || seq[8B] || AES-256-GCM ciphertext)
-- 0x11 RATCHET_REQ / 0x12 RATCHET_ACK (HKDF-SHA384 forward-secure key epoch rotation)
-- 0xFF ALERT_ABORT (firewall block or verification failure)
+- 0x11 RATCHET_REQ / 0x12 RATCHET_ACK (AEAD + inner-type authenticated control records)
+- 0xFF ALERT_ABORT (plaintext only pre-handshake; AEAD-authenticated post-handshake)
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import hmac
 import json
@@ -27,6 +28,9 @@ import struct
 import time
 from dataclasses import dataclass
 from typing import Any
+
+import httpx
+from cryptography.exceptions import InvalidTag
 
 from quantumguard.crypto_core import (
     AES256GCMChannel,
@@ -150,6 +154,38 @@ async def _write_app_data_frame(
     await writer.drain()
 
 
+async def _write_control_frame(
+    writer: asyncio.StreamWriter,
+    frame_type: int,
+    payload: bytes,
+    channel: AES256GCMChannel,
+) -> None:
+    """Wrap post-handshake control frames (RATCHET_REQ/ACK, ALERT_ABORT) under the AEAD record layer."""
+    inner = bytes([frame_type]) + payload
+    epoch, seq, ct = channel.encrypt_record(inner)
+    body = _DATA_SEQ_STRUCT.pack(epoch, seq) + ct
+    await _write_frame(writer, frame_type, body)
+
+
+def _decrypt_control_body(
+    frame_type: int,
+    body: bytes,
+    channel: AES256GCMChannel,
+) -> bytes:
+    """Verify and decrypt an authenticated post-handshake control record.
+
+    Raises CryptoEngineError or InvalidTag on any unauthenticated/spoofed/replayed frame
+    without mutating channel epoch or rx_seq.
+    """
+    if len(body) < 12 + 16 + 1:
+        raise CryptoEngineError("Unauthenticated or truncated control frame")
+    epoch, seq = _DATA_SEQ_STRUCT.unpack_from(body, 0)
+    inner = channel.decrypt_record(epoch, seq, body[12:])
+    if not inner or inner[0] != frame_type:
+        raise CryptoEngineError("Control frame inner type mismatch")
+    return inner[1:]
+
+
 async def _write_frame(writer: asyncio.StreamWriter, frame_type: int, payload: bytes) -> None:
     if len(payload) > MAX_FRAME_BYTES:
         raise CryptoEngineError(f"Frame size {len(payload)} exceeds {MAX_FRAME_BYTES}")
@@ -185,6 +221,10 @@ class TunnelServer:
         policy: SecurityPolicy | None = None,
         upstream: tuple[str, int] | None = None,
         ratchet_every_frames: int = 0,
+        max_connections: int = 128,
+        max_preauth: int = 32,
+        max_preauth_per_ip: int = 8,
+        preauth_timeout_sec: float = 3.0,
     ) -> None:
         self.host = host
         self.port = port
@@ -194,10 +234,25 @@ class TunnelServer:
         self.firewall = HandshakeFirewall(self.policy)
         self.upstream = upstream
         self.ratchet_every_frames = ratchet_every_frames
+        self.max_connections = max(1, max_connections)
+        self.max_preauth = max(1, max_preauth)
+        self.max_preauth_per_ip = max(1, max_preauth_per_ip)
+        self.preauth_timeout_sec = max(0.5, preauth_timeout_sec)
         self._server: asyncio.AbstractServer | None = None
         self.active_port: int = port
         self.completed_handshakes: int = 0
+        self.rejected_over_cap: int = 0
         self.last_telemetry: HandshakeTelemetry | None = None
+        self._active_connections: int = 0
+        self._active_preauth: int = 0
+        self._preauth_by_ip: dict[str, int] = {}
+        self._last_emfile_log: float = 0.0
+
+    def _log_rate_limited(self, msg: str) -> None:
+        now = time.monotonic()
+        if (now - self._last_emfile_log) >= 5.0:
+            self._last_emfile_log = now
+            _logger.warning(msg)
 
     async def start(self) -> int:
         self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
@@ -231,12 +286,44 @@ class TunnelServer:
             await _write_frame(writer, FT_ALERT_ABORT, payload)
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        peer = writer.get_extra_info("peername")
+        peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else "unknown"
+
+        # Fix F1 & F2: Enforce global, pre-auth, and per-IP pre-auth connection caps before allocating crypto work.
+        ip_count = self._preauth_by_ip.get(peer_ip, 0)
+        if (
+            self._active_connections >= self.max_connections
+            or self._active_preauth >= self.max_preauth
+            or ip_count >= self.max_preauth_per_ip
+        ):
+            self.rejected_over_cap += 1
+            await close_writer_bounded(writer, timeout=0.5)
+            return
+
+        self._active_connections += 1
+        self._active_preauth += 1
+        self._preauth_by_ip[peer_ip] = ip_count + 1
+        in_preauth = True
+
+        def _release_preauth() -> None:
+            nonlocal in_preauth
+            if in_preauth:
+                in_preauth = False
+                self._active_preauth = max(0, self._active_preauth - 1)
+                rem = self._preauth_by_ip.get(peer_ip, 1) - 1
+                if rem <= 0:
+                    self._preauth_by_ip.pop(peer_ip, None)
+                else:
+                    self._preauth_by_ip[peer_ip] = rem
+
         t0 = time.perf_counter()
         wire_bytes = 0
         _enable_tcp_nodelay(writer)
         try:
-            # 1. Read & Firewall-check binary CLIENT_HELLO (strict 64 KiB pre-auth frame ceiling)
-            ftype, ch_bytes = await _read_frame(reader, timeout=5.0, max_bytes=PRE_AUTH_MAX_FRAME_BYTES)
+            # 1. Read & Firewall-check binary CLIENT_HELLO (strict 64 KiB pre-auth frame ceiling & tight timeout)
+            ftype, ch_bytes = await _read_frame(
+                reader, timeout=self.preauth_timeout_sec, max_bytes=PRE_AUTH_MAX_FRAME_BYTES
+            )
             wire_bytes += FRAME_HEADER_BYTES + len(ch_bytes)
             if ftype != FT_CLIENT_HELLO:
                 await self._abort(writer, "ERR_UNEXPECTED_FRAME", f"Expected CLIENT_HELLO, got {ftype}")
@@ -251,12 +338,16 @@ class TunnelServer:
             cli_share = ch.hybrid_share
             cli_pk_bytes = ch.client_mldsa_pk
 
-            # 2. Fetch ETSI 014 QKD key only when hybrid QKD suite is negotiated
+            # 2. Fetch ETSI 014 QKD key only when hybrid QKD suite is negotiated (Fix F3: clean error mapping)
             if suite_id == CNSA2_SUITE_HYBRID_QKD:
-                qkd_key = self.key_provider.get_key_with_ids(
-                    slave_sae_id=self.identity.peer_id,
-                    key_id=qkd_key_id,
-                )
+                try:
+                    qkd_key = self.key_provider.get_key_with_ids(
+                        slave_sae_id=self.identity.peer_id,
+                        key_id=qkd_key_id,
+                    )
+                except (httpx.HTTPStatusError, httpx.RequestError) as exc:
+                    self._log_rate_limited(f"TunnelServer KME redemption error: {type(exc).__name__}")
+                    raise DowngradeBlockedError("ERR_KME_ERROR", f"KME redemption failed ({type(exc).__name__})") from exc
                 qkd_key_id = qkd_key.key_id
                 qkd_key_bytes = qkd_key.key_bytes
                 qkd_qber = qkd_key.qber
@@ -296,7 +387,9 @@ class TunnelServer:
             )
 
             # 5. Receive & verify compact binary CLIENT_FINISH (Mitigates asymmetric abort)
-            ftype_fin, fin_bytes = await _read_frame(reader, timeout=5.0, max_bytes=PRE_AUTH_MAX_FRAME_BYTES)
+            ftype_fin, fin_bytes = await _read_frame(
+                reader, timeout=self.preauth_timeout_sec, max_bytes=PRE_AUTH_MAX_FRAME_BYTES
+            )
             wire_bytes += FRAME_HEADER_BYTES + len(fin_bytes)
             if ftype_fin != FT_CLIENT_FINISH:
                 await self._abort(writer, "ERR_MISSING_CLIENT_FINISH", "Asymmetric abort detected before commit")
@@ -322,6 +415,7 @@ class TunnelServer:
             wire_bytes += FRAME_HEADER_BYTES + len(ack_payload)
 
             channel = AES256GCMChannel.from_session_material("server", mat)
+            _release_preauth()
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             self.completed_handshakes += 1
             self.last_telemetry = HandshakeTelemetry(
@@ -344,12 +438,20 @@ class TunnelServer:
                 await self._echo_loop(reader, writer, channel)
         except (asyncio.IncompleteReadError, ConnectionResetError, TimeoutError):
             pass
+        except OSError as exc:
+            if exc.errno in (errno.EMFILE, errno.ENFILE):
+                self._log_rate_limited(f"TunnelServer FD exhaustion ({exc.errno}); backing off")
+                await asyncio.sleep(0.05)
+            else:
+                self._log_rate_limited(f"TunnelServer socket error: {exc.errno}")
         except (CryptoEngineError, DowngradeBlockedError) as exc:
             await self._abort(writer, "ERR_CRYPTO_POLICY", str(exc))
         except Exception:
-            _logger.warning("TunnelServer unexpected error while handling peer", exc_info=True)
+            self._log_rate_limited("TunnelServer unexpected error while handling peer")
             await self._abort(writer, "ERR_INTERNAL", "Internal protocol error")
         finally:
+            _release_preauth()
+            self._active_connections = max(0, self._active_connections - 1)
             await close_writer_bounded(writer)
 
     async def _echo_loop(
@@ -358,6 +460,7 @@ class TunnelServer:
         writer: asyncio.StreamWriter,
         channel: AES256GCMChannel,
     ) -> None:
+        frames_since_ratchet = 0
         while True:
             try:
                 ftype, body = await _read_frame(reader, timeout=60.0)
@@ -367,10 +470,30 @@ class TunnelServer:
                 pt = _decrypt_app_data_body(body, channel)
                 r_epoch, r_seq, r_ct = channel.encrypt_record(pt)
                 await _write_app_data_frame(writer, r_epoch, r_seq, r_ct)
+                frames_since_ratchet += 1
+                if self.ratchet_every_frames > 0 and frames_since_ratchet >= self.ratchet_every_frames:
+                    frames_since_ratchet = 0
+                    next_epoch = channel.epoch + 1
+                    await _write_control_frame(writer, FT_RATCHET_ACK, struct.pack(">I", next_epoch), channel)
+                    channel.ratchet()
             elif ftype == FT_RATCHET_REQ:
-                new_epoch = channel.ratchet()
-                await _write_frame(writer, FT_RATCHET_ACK, struct.pack(">I", new_epoch))
+                # Fix C1: Require authenticated AEAD control record; ignore raw/unauthenticated injection.
+                try:
+                    _decrypt_control_body(FT_RATCHET_REQ, body, channel)
+                except (CryptoEngineError, InvalidTag):
+                    self._log_rate_limited("Ignored unauthenticated FT_RATCHET_REQ frame")
+                    continue
+                frames_since_ratchet = 0
+                next_epoch = channel.epoch + 1
+                await _write_control_frame(writer, FT_RATCHET_ACK, struct.pack(">I", next_epoch), channel)
+                channel.ratchet()
             elif ftype == FT_ALERT_ABORT:
+                # Fix C1b: Ignore unauthenticated post-handshake FT_ALERT_ABORT injection.
+                try:
+                    _decrypt_control_body(FT_ALERT_ABORT, body, channel)
+                except (CryptoEngineError, InvalidTag):
+                    self._log_rate_limited("Ignored unauthenticated post-handshake FT_ALERT_ABORT frame")
+                    continue
                 break
 
     async def _proxy_loop(
@@ -383,18 +506,38 @@ class TunnelServer:
             raise RuntimeError("Upstream host/port is not configured")
         up_reader, up_writer = await asyncio.open_connection(self.upstream[0], self.upstream[1])
         _enable_tcp_nodelay(up_writer)
+        frames_since_ratchet = 0
 
         async def _c2u() -> None:
+            nonlocal frames_since_ratchet
             while True:
                 ftype, body = await _read_frame(cli_reader, timeout=120.0)
                 if ftype == FT_APP_DATA:
                     pt = _decrypt_app_data_body(body, channel)
                     up_writer.write(pt)
                     await up_writer.drain()
+                    frames_since_ratchet += 1
+                    if self.ratchet_every_frames > 0 and frames_since_ratchet >= self.ratchet_every_frames:
+                        frames_since_ratchet = 0
+                        next_epoch = channel.epoch + 1
+                        await _write_control_frame(cli_writer, FT_RATCHET_ACK, struct.pack(">I", next_epoch), channel)
+                        channel.ratchet()
                 elif ftype == FT_RATCHET_REQ:
-                    new_epoch = channel.ratchet()
-                    await _write_frame(cli_writer, FT_RATCHET_ACK, struct.pack(">I", new_epoch))
+                    try:
+                        _decrypt_control_body(FT_RATCHET_REQ, body, channel)
+                    except (CryptoEngineError, InvalidTag):
+                        self._log_rate_limited("Ignored unauthenticated FT_RATCHET_REQ frame in proxy")
+                        continue
+                    frames_since_ratchet = 0
+                    next_epoch = channel.epoch + 1
+                    await _write_control_frame(cli_writer, FT_RATCHET_ACK, struct.pack(">I", next_epoch), channel)
+                    channel.ratchet()
                 elif ftype == FT_ALERT_ABORT:
+                    try:
+                        _decrypt_control_body(FT_ALERT_ABORT, body, channel)
+                    except (CryptoEngineError, InvalidTag):
+                        self._log_rate_limited("Ignored unauthenticated post-handshake FT_ALERT_ABORT in proxy")
+                        continue
                     with contextlib.suppress(Exception):
                         if up_writer.can_write_eof():
                             up_writer.write_eof()
@@ -419,7 +562,6 @@ class TunnelServer:
                     exc, (asyncio.IncompleteReadError, ConnectionResetError, TimeoutError)
                 ):
                     raise exc
-            # Give sibling task brief window to drain final response after client EOF, then close
             if pending:
                 await asyncio.wait(pending, timeout=0.5)
         finally:
@@ -459,7 +601,10 @@ class TunnelClient:
         _enable_tcp_nodelay(writer)
         try:
             if self.suite_id == CNSA2_SUITE_HYBRID_QKD:
-                qkd_key = self.key_provider.get_key(slave_sae_id=target_sae_id, size_bits=256)
+                try:
+                    qkd_key = self.key_provider.get_key(slave_sae_id=target_sae_id, size_bits=256)
+                except (httpx.HTTPStatusError, httpx.RequestError) as exc:
+                    raise DowngradeBlockedError("ERR_KME_ERROR", f"KME key fetch failed ({type(exc).__name__})") from exc
                 qkd_key_id = qkd_key.key_id
                 qkd_key_bytes = qkd_key.key_bytes
                 qkd_qber = qkd_key.qber
@@ -554,18 +699,31 @@ class TunnelClient:
 
     @staticmethod
     async def recv_encrypted(reader: asyncio.StreamReader, channel: AES256GCMChannel, timeout: float = 10.0) -> bytes:
-        ftype, body = await _read_frame(reader, timeout=timeout)
-        if ftype != FT_APP_DATA:
+        while True:
+            ftype, body = await _read_frame(reader, timeout=timeout)
+            if ftype == FT_APP_DATA:
+                return _decrypt_app_data_body(body, channel)
+            if ftype == FT_RATCHET_ACK:
+                payload = _decrypt_control_body(FT_RATCHET_ACK, body, channel)
+                if len(payload) != 4:
+                    raise CryptoEngineError("Invalid authenticated RATCHET_ACK payload")
+                srv_epoch = struct.unpack(">I", payload)[0]
+                cli_epoch = channel.ratchet()
+                if srv_epoch != cli_epoch:
+                    raise CryptoEngineError(f"Auto-ratchet epoch mismatch: srv={srv_epoch} cli={cli_epoch}")
+                continue
             raise CryptoEngineError(f"Expected APP_DATA, got type={ftype}")
-        return _decrypt_app_data_body(body, channel)
 
     @staticmethod
     async def ratchet(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, channel: AES256GCMChannel) -> int:
-        await _write_frame(writer, FT_RATCHET_REQ, b"")
+        await _write_control_frame(writer, FT_RATCHET_REQ, b"", channel)
         ftype, body = await _read_frame(reader, timeout=10.0)
-        if ftype != FT_RATCHET_ACK or len(body) != 4:
-            raise CryptoEngineError("Ratchet handshake failed")
-        srv_epoch = struct.unpack(">I", body)[0]
+        if ftype != FT_RATCHET_ACK:
+            raise CryptoEngineError("Ratchet handshake failed: unexpected frame type")
+        payload = _decrypt_control_body(FT_RATCHET_ACK, body, channel)
+        if len(payload) != 4:
+            raise CryptoEngineError("Ratchet handshake failed: invalid payload length")
+        srv_epoch = struct.unpack(">I", payload)[0]
         cli_epoch = channel.ratchet()
         if srv_epoch != cli_epoch:
             raise CryptoEngineError(f"Ratchet epoch mismatch: srv={srv_epoch} cli={cli_epoch}")
@@ -594,7 +752,7 @@ async def run_local_proxy_bridge(
                 data = await local_reader.read(131_072)
                 if not data:
                     with contextlib.suppress(Exception):
-                        await _write_frame(t_writer, FT_ALERT_ABORT, b"EOF")
+                        await _write_control_frame(t_writer, FT_ALERT_ABORT, b"EOF", channel)
                     break
                 await TunnelClient.send_encrypted(t_writer, channel, data)
 

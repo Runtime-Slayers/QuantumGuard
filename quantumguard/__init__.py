@@ -44,7 +44,7 @@ from quantumguard.cbom_scanner import (
     generate_cyclonedx_cbom,
 )
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 __all__ = [
     "__version__",

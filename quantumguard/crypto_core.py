@@ -311,12 +311,17 @@ class SimulatedLEOBB84Provider(KeyProvider):
         altitude_km: float = 500.0,
         elevation_deg: float = 35.0,
         *,
+        raw_key_bytes: bytes | None = None,
         allow_insecure_dev_default: bool = False,
         max_consumed_ids: int = 100_000,
         max_key_age_s: float = 300.0,
         pool_batch_size: int = 128,
     ) -> None:
-        if kms_pool_secret is None:
+        if raw_key_bytes is not None:
+            if len(raw_key_bytes) < 32:
+                raise CryptoEngineError("raw_key_bytes must be at least 32 bytes")
+            pool_material = raw_key_bytes
+        elif kms_pool_secret is None:
             if not allow_insecure_dev_default:
                 raise CryptoEngineError(
                     "SimulatedLEOBB84Provider requires explicit kms_pool_secret (>= 32 bytes); "
@@ -331,7 +336,16 @@ class SimulatedLEOBB84Provider(KeyProvider):
         else:
             if len(kms_pool_secret) < 32:
                 raise CryptoEngineError("kms_pool_secret must be at least 32 bytes")
-            pool_material = kms_pool_secret
+            # Memory-hard scrypt stretching slows offline dictionary guessing on human secrets.
+            pool_material = hashlib.scrypt(
+                kms_pool_secret,
+                salt=b"QuantumGuard-KMS-Pool-scrypt-v1",
+                n=2**15,
+                r=8,
+                p=1,
+                maxmem=64 * 1024 * 1024,
+                dklen=48,
+            )
         if max_consumed_ids < 1:
             raise CryptoEngineError("max_consumed_ids must be positive")
         if max_key_age_s <= 0.0:
@@ -456,6 +470,7 @@ class Etsi014Client(KeyProvider):
         timeout_sec: float = 5.0,
         verify_tls: bool | str = True,
         client_cert: tuple[str, str] | None = None,
+        bearer_token: str | None = None,
         allow_insecure_http: bool = False,
     ) -> None:
         parsed_url = urllib.parse.urlparse(base_url)
@@ -479,6 +494,7 @@ class Etsi014Client(KeyProvider):
         self.timeout_sec = timeout_sec
         self.verify_tls = verify_tls
         self.client_cert = client_cert
+        self.bearer_token = bearer_token
         self._allow_insecure_http = allow_insecure_http
 
     def _client(self) -> httpx.Client:
@@ -491,11 +507,15 @@ class Etsi014Client(KeyProvider):
             ssl_ctx = True
         else:
             raise CryptoEngineError("TLS certificate verification must remain enabled for ETSI 014 HTTPS calls")
+        headers: dict[str, str] = {}
+        if self.bearer_token:
+            headers["Authorization"] = f"Bearer {self.bearer_token}"
         return httpx.Client(
             base_url=self.base_url,
             timeout=self.timeout_sec,
             verify=ssl_ctx,
             cert=self.client_cert,
+            headers=headers or None,
         )
 
     @staticmethod
@@ -565,7 +585,11 @@ class Etsi014Client(KeyProvider):
 
 
 def _gf128_mul(x: int, y: int) -> int:
-    """Constant-time carry-less multiplication in GF(2^128) modulo x^128 + x^7 + x^2 + x + 1."""
+    """Reference pure-Python carry-less multiplication in GF(2^128) mod x^128 + x^7 + x^2 + x + 1.
+
+    Note: CPython arbitrary-precision integer arithmetic is NOT guaranteed constant-time;
+    this function is provided as a readable reference for control-plane framing.
+    """
     z = 0
     v = x
     for i in range(128):
@@ -607,10 +631,11 @@ def _get_wc_seq_state(key_bytes: bytes) -> _KeySeqState:
 class WegmanCarterMAC:
     """GF(2^128) epsilon-ASU2 polynomial MAC masked by a computational HKDF-SHA384 PRF pad.
 
-    Evaluates Poly(H, M) XOR HKDF-SHA384(pad_seed, seq), matching De Lazzari et al. (2026)
-    control-plane framing. The classical information-theoretic bound (eps <= L/2^128) applies
-    only to a truly uniform one-time pad; with HKDF-SHA384, pad unpredictability relies on the
-    PRF assumption and strict single-use seq enforcement scoped to the key lifecycle.
+    Evaluates Poly(H, M) XOR HKDF-SHA384(pad_seed, seq) following Wegman & Carter (1981)
+    and the GF(2^128) polynomial convention of NIST SP 800-38D. The classical information-theoretic
+    bound (eps <= L/2^128) applies only to a truly uniform one-time pad; with HKDF-SHA384, pad
+    unpredictability relies on the PRF assumption and strict single-use seq enforcement scoped
+    to the key lifecycle.
     """
 
     def __init__(self, key_bytes: bytes) -> None:
@@ -755,8 +780,8 @@ def derive_hybrid_session_keys(
 ) -> SessionKeyMaterial:
     """Derive direction-separated AEAD + Wegman-Carter keys using HKDF-SHA384.
 
-    Mitigates Dependent-Key attacks (Hovelmanns et al., 2025) by binding
-    K_QKD || K_MLKEM1024 || K_P384 to SHA384(transcript) || suite_id || qkd_key_id.
+    Provides transcript-bound hybrid key derivation (RFC 10024; NIST SP 800-56C / FIPS 203)
+    by binding K_QKD || K_MLKEM1024 || K_P384 to SHA384(transcript) || suite_id || qkd_key_id.
     """
     if len(k_p384) != P384_SS_BYTES:
         raise CryptoEngineError("P-384 shared secret must be 48 bytes")
@@ -815,6 +840,8 @@ class AES256GCMChannel:
     _control_mac: WegmanCarterMAC | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
+        if len(self.tx_key) != 32 or len(self.rx_key) != 32:
+            raise CryptoEngineError("AES-256-GCM requires 32-byte (256-bit) tx_key and rx_key")
         self._tx_cipher = AESGCM(self.tx_key)
         self._rx_cipher = AESGCM(self.rx_key)
         tx_dir = "c2s" if self.role == "client" else "s2c"

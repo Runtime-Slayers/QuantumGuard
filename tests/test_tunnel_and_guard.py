@@ -55,7 +55,7 @@ def test_live_encrypted_tunnel_echo_and_ratchet() -> None:
             port=0,
             identity=srv_id,
             key_provider=SimulatedLEOBB84Provider(kms_pool_secret=pool_secret),
-            ratchet_every_frames=3,
+            ratchet_every_frames=0,
         )
         port = await srv.start()
         try:

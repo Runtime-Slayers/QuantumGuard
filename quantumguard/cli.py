@@ -4,11 +4,11 @@
 QuantumGuard Command-Line Interface.
 
 Subcommands:
-- serve       Start CNSA 2.0 + ETSI 014 encrypted tunnel server (echo or TCP proxy)
-- connect     Connect client (one-shot echo test or local port-forwarding bridge)
-- attack-test Run 1,000+ live adversarial downgrade/replay/Key-ID-swap attacks
-- audit       Recursively scan code/configs for CycloneDX CBOM & CNSA 2.0 gate
-- bench       Run live FIPS 203/204, localhost handshake, and AES-256-GCM throughput benchmarks
+- serve             Start CNSA 2.0 + ETSI 014 encrypted tunnel server (echo or TCP proxy)
+- connect           Connect client (one-shot echo test or local port-forwarding bridge)
+- attack-test       Run 1,000+ live adversarial downgrade/replay/Key-ID-swap attacks
+- audit / cbom-scan Recursively scan code/configs for CycloneDX CBOM & CNSA 2.0 gate
+- bench             Run live FIPS 203/204, localhost handshake, and AES-256-GCM throughput benchmarks
 - demo              Start interactive FastAPI security console
 - kme-mock          Start live ETSI GS QKD 014 HTTP mock KME server
 - sidechannel-check Run TEC 91011:2026 / dudect Welch t-test timing detector
@@ -18,17 +18,23 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import binascii
 import json
 import os
+from pathlib import Path
 import secrets
 import statistics
+import sys
 import time
+import urllib.parse
 
 from rich.console import Console
 from rich.table import Table
 
 from quantumguard.cbom_scanner import audit_path, write_cbom_json
 from quantumguard.crypto_core import (
+    CryptoEngineError,
     Etsi014Client,
     IdentityKeyPair,
     KeyProvider,
@@ -54,23 +60,155 @@ def _parse_host_port(addr: str) -> tuple[str, int]:
     return host, int(port_str)
 
 
-def _build_provider(etsi_url: str | None, pool_secret_str: str | None) -> KeyProvider:
+def _parse_pins(pin_args: list[str] | None) -> frozenset[str]:
+    pins: set[str] = set()
+    for raw in pin_args or []:
+        for part in raw.split(","):
+            val = part.strip().lower()
+            if val:
+                pins.add(val)
+    return frozenset(pins)
+
+
+def _load_or_init_identity(
+    peer_id: str,
+    seed_file: str | None,
+    *,
+    init_identity: bool = False,
+) -> IdentityKeyPair:
+    if not seed_file:
+        return IdentityKeyPair.generate(peer_id)
+    path = Path(seed_file)
+    if path.exists():
+        raw = path.read_bytes()
+        if len(raw) < 32:
+            raise CryptoEngineError(f"Identity seed file {seed_file!r} must contain at least 32 bytes")
+        return IdentityKeyPair.from_seed(peer_id, raw[:32])
+    if not init_identity:
+        raise CryptoEngineError(
+            f"Identity seed file {seed_file!r} does not exist; pass --init-identity to create one (0o600)."
+        )
+    seed = secrets.token_bytes(32)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = os.open(str(path), flags, 0o600)
+    try:
+        os.write(fd, seed)
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(str(path), 0o600)
+    except OSError:
+        pass
+    console.print(f"[green]Initialized identity seed[/] at [bold]{path}[/] (mode 0600)")
+    return IdentityKeyPair.from_seed(peer_id, seed)
+
+
+def _decode_secret_material(secret_text: str) -> tuple[bytes | None, bytes | None]:
+    """Return (raw_key_bytes, passphrase_bytes) based on optional hex:/base64: prefix."""
+    stripped = secret_text.strip()
+    if stripped.startswith("hex:"):
+        try:
+            raw = bytes.fromhex(stripped[4:].strip())
+        except ValueError as exc:
+            raise CryptoEngineError("Invalid hex: pool secret encoding") from exc
+        if len(raw) < 32:
+            raise CryptoEngineError("Decoded hex: pool secret must be at least 32 bytes")
+        return raw, None
+    if stripped.startswith("base64:"):
+        try:
+            raw = base64.b64decode(stripped[7:].strip(), validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise CryptoEngineError("Invalid base64: pool secret encoding") from exc
+        if len(raw) < 32:
+            raise CryptoEngineError("Decoded base64: pool secret must be at least 32 bytes")
+        return raw, None
+    return None, stripped.encode("utf-8")
+
+
+def _build_provider(
+    etsi_url: str | None,
+    pool_secret_str: str | None,
+    *,
+    pool_secret_file: str | None = None,
+    etsi_token: str | None = None,
+    etsi_cert: str | None = None,
+    etsi_key: str | None = None,
+    insecure_dev: bool = False,
+) -> KeyProvider:
     if etsi_url:
-        return Etsi014Client(base_url=etsi_url)
+        parsed = urllib.parse.urlparse(etsi_url)
+        if parsed.scheme != "https" and not insecure_dev:
+            raise CryptoEngineError(
+                f"Refusing non-HTTPS --etsi-url {etsi_url!r}; require https:// or pass --insecure-dev explicitly."
+            )
+        token = etsi_token or os.environ.get("QUANTUMGUARD_ETSI_TOKEN")
+        client_cert: tuple[str, str] | None = None
+        if bool(etsi_cert) != bool(etsi_key):
+            raise CryptoEngineError("Both --etsi-cert and --etsi-key are required for mTLS")
+        if etsi_cert and etsi_key:
+            client_cert = (etsi_cert, etsi_key)
+        return Etsi014Client(
+            base_url=etsi_url,
+            bearer_token=token,
+            client_cert=client_cert,
+            allow_insecure_http=insecure_dev and parsed.scheme == "http",
+        )
+
+    if pool_secret_file:
+        text = Path(pool_secret_file).read_text(encoding="utf-8")
+        raw_key, passphrase = _decode_secret_material(text)
+        return SimulatedLEOBB84Provider(kms_pool_secret=passphrase, raw_key_bytes=raw_key)
+
     env_secret = os.environ.get("QUANTUMGUARD_KMS_POOL_SECRET")
-    chosen = pool_secret_str or env_secret
-    if chosen is not None:
-        return SimulatedLEOBB84Provider(kms_pool_secret=chosen.encode("utf-8"))
-    console.print("[yellow]Warning:[/] No --etsi-url/--pool-secret set; using insecure local dev QKD pool.")
-    return SimulatedLEOBB84Provider(allow_insecure_dev_default=True)
+    if env_secret:
+        raw_key, passphrase = _decode_secret_material(env_secret)
+        return SimulatedLEOBB84Provider(kms_pool_secret=passphrase, raw_key_bytes=raw_key)
+
+    if pool_secret_str is not None:
+        console.print(
+            "[yellow]Warning:[/] --pool-secret on argv is visible in process listings (/proc); "
+            "prefer --pool-secret-file or QUANTUMGUARD_KMS_POOL_SECRET."
+        )
+        raw_key, passphrase = _decode_secret_material(pool_secret_str)
+        return SimulatedLEOBB84Provider(kms_pool_secret=passphrase, raw_key_bytes=raw_key)
+
+    if insecure_dev:
+        console.print(
+            "[bold yellow]WARNING (--insecure-dev):[/] Using non-secret local dev QKD pool key; "
+            "NEVER use in production or over untrusted networks."
+        )
+        return SimulatedLEOBB84Provider(allow_insecure_dev_default=True)
+
+    raise CryptoEngineError(
+        "Refusing to start without key material. Supply --etsi-url (HTTPS), --pool-secret-file, "
+        "QUANTUMGUARD_KMS_POOL_SECRET, or pass --insecure-dev strictly for local demos."
+    )
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
     host, port = _parse_host_port(args.listen)
     upstream = _parse_host_port(args.upstream) if args.upstream else None
-    provider = _build_provider(args.etsi_url, args.pool_secret)
-    identity = IdentityKeyPair.generate(args.peer_id)
-    policy = SecurityPolicy(require_qkd_binding=not args.allow_pqc_only)
+    try:
+        provider = _build_provider(
+            args.etsi_url,
+            args.pool_secret,
+            pool_secret_file=args.pool_secret_file,
+            etsi_token=args.etsi_token,
+            etsi_cert=args.etsi_cert,
+            etsi_key=args.etsi_key,
+            insecure_dev=args.insecure_dev,
+        )
+        identity = _load_or_init_identity(args.peer_id, args.identity, init_identity=args.init_identity)
+    except (CryptoEngineError, OSError, ValueError) as exc:
+        console.print(f"[bold red]Error:[/] {exc}")
+        return 2
+
+    pins = _parse_pins(args.pin)
+    policy = SecurityPolicy(
+        require_qkd_binding=not args.allow_pqc_only,
+        trusted_peer_fingerprints=pins,
+    )
 
     async def _run() -> None:
         srv = TunnelServer(
@@ -83,9 +221,10 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         )
         bound_port = await srv.start()
         mode = f"proxy->{args.upstream}" if upstream else "echo"
+        pin_info = f"pinned={len(pins)}" if pins else "unpinned"
         console.print(
             f"[bold cyan]QuantumGuard Server[/] listening on [bold]{host}:{bound_port}[/] "
-            f"mode=[bold]{mode}[/] ML-DSA-87 fp=[green]{identity.fingerprint()}[/]"
+            f"mode=[bold]{mode}[/] {pin_info} ML-DSA-87 fp=[green]{identity.fingerprint()}[/]"
         )
         await srv.serve_forever()
 
@@ -98,9 +237,37 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 def _cmd_connect(args: argparse.Namespace) -> int:
     peer_host, peer_port = _parse_host_port(args.peer)
-    provider = _build_provider(args.etsi_url, args.pool_secret)
-    identity = IdentityKeyPair.generate(args.peer_id)
-    client = TunnelClient(identity=identity, key_provider=provider)
+    pins = _parse_pins(args.pin)
+    if not pins:
+        if args.insecure_dev or args.allow_unpinned:
+            console.print(
+                "[bold yellow]WARNING:[/] Connecting without --pin (server identity is NOT pinned; "
+                "vulnerable to active MITM)."
+            )
+        else:
+            console.print(
+                "[bold red]Error:[/] Refusing to connect without --pin <server-fingerprint>. "
+                "Supply --pin from server startup output, or pass --allow-unpinned / --insecure-dev for local demos."
+            )
+            return 2
+
+    try:
+        provider = _build_provider(
+            args.etsi_url,
+            args.pool_secret,
+            pool_secret_file=args.pool_secret_file,
+            etsi_token=args.etsi_token,
+            etsi_cert=args.etsi_cert,
+            etsi_key=args.etsi_key,
+            insecure_dev=args.insecure_dev,
+        )
+        identity = _load_or_init_identity(args.peer_id, args.identity, init_identity=args.init_identity)
+    except (CryptoEngineError, OSError, ValueError) as exc:
+        console.print(f"[bold red]Error:[/] {exc}")
+        return 2
+
+    policy = SecurityPolicy(trusted_peer_fingerprints=pins)
+    client = TunnelClient(identity=identity, key_provider=provider, policy=policy)
 
     if args.listen:
         l_host, l_port = _parse_host_port(args.listen)
@@ -133,7 +300,11 @@ def _cmd_connect(args: argparse.Namespace) -> int:
             writer.close()
             await writer.wait_closed()
 
-    return asyncio.run(_oneshot())
+    try:
+        return asyncio.run(_oneshot())
+    except CryptoEngineError as exc:
+        console.print(f"[bold red]Connection rejected:[/] {exc}")
+        return 1
 
 
 def _cmd_attack_test(args: argparse.Namespace) -> int:
@@ -144,7 +315,7 @@ def _cmd_attack_test(args: argparse.Namespace) -> int:
             srv = TunnelServer(
                 host="127.0.0.1",
                 port=0,
-                key_provider=SimulatedLEOBB84Provider(kms_pool_secret=secrets.token_bytes(32)),
+                key_provider=SimulatedLEOBB84Provider(raw_key_bytes=secrets.token_bytes(32)),
             )
             host = "127.0.0.1"
             port = await srv.start()
@@ -182,7 +353,7 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     table.add_column("CNSA 2.0")
     table.add_column("Rule")
     for f in report.findings:
-        sev_style = {"CRITICAL": "red", "HIGH": "yellow", "MEDIUM": "magenta", "INFO": "green"}.get(f.severity, "white")
+        sev_style = {"CRITICAL": "red", "HIGH": "yellow", "MEDIUM": "magenta", "WARN": "yellow", "INFO": "green"}.get(f.severity, "white")
         status = "[green]PASS[/]" if f.compliant_cnsa2 else "[red]FAIL[/]"
         table.add_row(f"[{sev_style}]{f.severity}[/]", f.algorithm, f"{f.file_path}:{f.line_number}", status, f.rule_id)
     console.print(table)
@@ -204,7 +375,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
     )
 
     async def _run_bench() -> dict[str, object]:
-        provider = SimulatedLEOBB84Provider(kms_pool_secret=secrets.token_bytes(32))
+        provider = SimulatedLEOBB84Provider(raw_key_bytes=secrets.token_bytes(32))
         srv = TunnelServer(host="127.0.0.1", port=0, key_provider=provider)
         port = await srv.start()
         hs_times: list[float] = []
@@ -218,7 +389,6 @@ def _cmd_bench(args: argparse.Namespace) -> int:
                 w.close()
                 await w.wait_closed()
 
-            # Throughput benchmark over single live encrypted socket (64-256 KiB chunking)
             r, w, ch, _ = await client.connect("127.0.0.1", port)
             chunk_bytes = max(65536, min(262144, args.chunk_kb * 1024))
             chunk = b"Q" * chunk_bytes
@@ -233,7 +403,6 @@ def _cmd_bench(args: argparse.Namespace) -> int:
             elapsed = time.perf_counter() - t0
             w.close()
             await w.wait_closed()
-            # Measure one-way plaintext throughput (bidirectional socket echoed 2x bytes)
             mb_per_sec = (n_chunks * len(chunk)) / (1024 * 1024) / elapsed
             return {
                 "handshakes": args.handshakes,
@@ -255,19 +424,27 @@ def _cmd_bench(args: argparse.Namespace) -> int:
 
 def _cmd_demo(args: argparse.Namespace) -> int:
     import uvicorn
+    from quantumguard.dashboard import app as dashboard_app
 
+    token = os.environ.get("QUANTUMGUARD_DASHBOARD_TOKEN") or dashboard_app.state.dashboard_token
+    dashboard_app.state.dashboard_token = token
     console.print(f"[bold cyan]Starting QuantumGuard FastAPI Console[/] at http://{args.host}:{args.port}")
-    uvicorn.run("quantumguard.dashboard:app", host=args.host, port=args.port, log_level="info")
+    console.print(f"[bold]Dashboard auth token (X-QuantumGuard-Token):[/] [green]{token}[/]")
+    uvicorn.run(dashboard_app, host=args.host, port=args.port, log_level="info")
     return 0
 
 
 def _cmd_kme_mock(args: argparse.Namespace) -> int:
     import uvicorn
+    from quantumguard.kme_mock import create_kme_app
 
+    token = args.auth_token or os.environ.get("QUANTUMGUARD_KME_TOKEN") or secrets.token_urlsafe(32)
+    app_inst = create_kme_app(auth_token=token, require_auth=True)
     console.print(
         f"[bold cyan]Starting QuantumGuard ETSI GS QKD 014 Mock KME[/] at http://{args.host}:{args.port}"
     )
-    uvicorn.run("quantumguard.kme_mock:kme_app", host=args.host, port=args.port, log_level="info")
+    console.print(f"[bold]KME Bearer token:[/] [green]{token}[/]")
+    uvicorn.run(app_inst, host=args.host, port=args.port, log_level="info")
     return 0
 
 
@@ -289,7 +466,7 @@ def _cmd_sidechannel_check(args: argparse.Namespace) -> int:
         table.add_column("Raw |t|", justify="right")
         table.add_column("Verdict", justify="center")
         for r in report.results:
-            style = "bold green" if r.verdict == "PASS" else "bold yellow"
+            style = "bold green" if r.verdict == "PASS" else ("bold red" if r.verdict == "FAIL" else "bold yellow")
             table.add_row(
                 r.name,
                 f"{r.cropped_n0}/{r.cropped_n1}",
@@ -311,6 +488,19 @@ def _cmd_sidechannel_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_shared_transport_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--identity", default=None, help="Path to persistent 32-byte ML-DSA-87 identity seed file")
+    p.add_argument("--init-identity", action="store_true", help="Create identity seed file (mode 0600) if missing")
+    p.add_argument("--pin", action="append", default=None, help="Trusted peer 24-hex fingerprint (repeatable or comma-separated)")
+    p.add_argument("--etsi-url", default=None, help="ETSI GS QKD 014 REST URL (https:// required unless --insecure-dev)")
+    p.add_argument("--etsi-token", default=None, help="Bearer token for ETSI 014 KME (or QUANTUMGUARD_ETSI_TOKEN)")
+    p.add_argument("--etsi-cert", default=None, help="Client certificate PEM path for ETSI 014 mTLS")
+    p.add_argument("--etsi-key", default=None, help="Client private key PEM path for ETSI 014 mTLS")
+    p.add_argument("--pool-secret", default=None, help="Shared QKD pool secret (prefer --pool-secret-file or env var)")
+    p.add_argument("--pool-secret-file", default=None, help="Path to file containing shared QKD pool secret")
+    p.add_argument("--insecure-dev", action="store_true", help="Allow insecure local dev pool/HTTP/unpinned defaults")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="quantumguard",
@@ -322,17 +512,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--listen", default="127.0.0.1:8443")
     p_serve.add_argument("--upstream", default=None, help="Optional upstream TCP host:port to forward decrypted traffic")
     p_serve.add_argument("--peer-id", default="qg-server")
-    p_serve.add_argument("--etsi-url", default=None, help="Optional ETSI GS QKD 014 REST URL")
-    p_serve.add_argument("--pool-secret", default=None, help="Shared simulated QKD KMS pool secret")
     p_serve.add_argument("--allow-pqc-only", action="store_true")
+    _add_shared_transport_args(p_serve)
 
     p_conn = sub.add_parser("connect", help="Connect to QuantumGuard server")
     p_conn.add_argument("--peer", required=True, help="Remote QuantumGuard host:port")
     p_conn.add_argument("--listen", default=None, help="Local TCP host:port to bridge over encrypted tunnel")
     p_conn.add_argument("--message", default="QuantumGuard CNSA 2.0 Live Socket Probe")
     p_conn.add_argument("--peer-id", default="qg-client")
-    p_conn.add_argument("--etsi-url", default=None)
-    p_conn.add_argument("--pool-secret", default=None)
+    p_conn.add_argument("--allow-unpinned", action="store_true", help="Explicitly permit unpinned server connection (unsafe)")
+    _add_shared_transport_args(p_conn)
 
     p_atk = sub.add_parser("attack-test", help="Run live red-team downgrade/replay/Key-ID attack suite")
     p_atk.add_argument("--host", default="127.0.0.1")
@@ -341,7 +530,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_atk.add_argument("--seed", type=int, default=42)
     p_atk.add_argument("--spawn-local", action="store_true")
 
-    p_aud = sub.add_parser("audit", help="Scan directory/file and emit CycloneDX CBOM JSON")
+    p_aud = sub.add_parser("audit", aliases=["cbom-scan"], help="Scan directory/file and emit CycloneDX CBOM JSON")
     p_aud.add_argument("path", help="File or directory to audit")
     p_aud.add_argument("--output", "-o", default=None, help="Output path for CycloneDX CBOM JSON")
 
@@ -352,11 +541,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_demo = sub.add_parser("demo", help="Launch interactive FastAPI web demo")
     p_demo.add_argument("--host", default="127.0.0.1")
-    p_demo.add_argument("--port", type=int, default=8080)
+    p_demo.add_argument("--port", type=int, default=7860)
 
     p_kme = sub.add_parser("kme-mock", help="Start ETSI GS QKD 014 HTTP mock KME server")
     p_kme.add_argument("--host", default="127.0.0.1")
     p_kme.add_argument("--port", type=int, default=8443)
+    p_kme.add_argument("--auth-token", default=None, help="Bearer token required on KME endpoints (or QUANTUMGUARD_KME_TOKEN)")
 
     p_sc = sub.add_parser(
         "sidechannel-check",
@@ -379,6 +569,7 @@ def main(argv: list[str] | None = None) -> int:
         "connect": _cmd_connect,
         "attack-test": _cmd_attack_test,
         "audit": _cmd_audit,
+        "cbom-scan": _cmd_audit,
         "bench": _cmd_bench,
         "demo": _cmd_demo,
         "kme-mock": _cmd_kme_mock,
@@ -388,4 +579,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        pass
     raise SystemExit(main())

@@ -72,7 +72,7 @@ jobs:
 
       - name: Run TEC 91011:2026 / dudect timing side-channel check
         run: |
-          python -m quantumguard sidechannel-check --samples 2000
+          python -m quantumguard sidechannel-check --samples 2000 --strict
 
       - name: Smoke-test LEO Sat-QKD + Erasure QEC benchmark
         run: |
@@ -91,10 +91,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends maude libgmp10 curl
+          mkdir -p "$HOME/.local/bin"
           curl -fL https://github.com/tamarin-prover/tamarin-prover/releases/download/1.12.0/tamarin-prover-1.12.0-linux64-ubuntu.tar.gz -o /tmp/tamarin.tar.gz
-          sudo tar -xzf /tmp/tamarin.tar.gz -C /usr/local/bin/
-          sudo chmod +x /usr/local/bin/tamarin-prover
-          tamarin-prover --version
+          echo "201be06f469e47cff554df6ca93db8366fc2c69d70c61fcbd1370a1074b469c6  /tmp/tamarin.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/tamarin.tar.gz -C "$HOME/.local/bin/"
+          chmod +x "$HOME/.local/bin/tamarin-prover"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/tamarin-prover" --version
 
       - name: Prove QuantumGuard Handshake Security Lemmas
         run: |

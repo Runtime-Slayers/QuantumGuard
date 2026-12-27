@@ -5,13 +5,14 @@ QuantumGuard Statistical Timing Side-Channel Detector (India TEC 91011:2026 / du
 
 Implements a non-AI, empirical constant-time verification harness following the
 dudect methodology (Reparaz, Balasch, Verbauwhede 2017) aligned with India DoT/TEC
-Test Guide TEC 91011:2026 (Section 5) using:
+Test Guide TEC 91011:2026 (Test case 5, GR clauses 2.1.18-2.1.20) using:
 - ``time.perf_counter_ns()`` high-resolution monotonic timing
 - Dedicated warmup cycles prior to data capture
 - Pre-generated fixed (Class 0) vs. random/corrupted (Class 1) input schedules
 - Interleaved randomized execution order to cancel thermal/frequency drift
 - Symmetric pooled 5%-95% percentile outlier cropping
-- Two-sample Welch's t-test with threshold |t| < 4.5 (PASS) vs. >= 4.5 (WARN/INVESTIGATE)
+- Two-sample Welch's t-test with threshold |t| < 4.5 (PASS) vs. >= 4.5 (WARN/INVESTIGATE),
+  and FAIL/INCONCLUSIVE on zero-variance/coarse-clock distributions (never false PASS)
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ from cryptography.hazmat.primitives.asymmetric import mlkem
 from quantumguard.crypto_core import WegmanCarterMAC
 from quantumguard.guard import HandshakeFirewall
 
-TEC_STANDARD_REF: str = "TEC 91011:2026 (Section 5) / dudect Welch t-test"
+TEC_STANDARD_REF: str = "TEC 91011:2026 (Test case 5, GR 2.1.18-2.1.20) / dudect Welch t-test"
 WELCH_T_THRESHOLD: float = 4.5
 DEFAULT_SAMPLES_PER_CLASS: int = 2500
 DEFAULT_WARMUP_SAMPLES: int = 500
@@ -103,7 +104,10 @@ def compute_welch_t_abs(
     v0 = math.fsum((x - m0) ** 2 for x in samples0) / (n0 - 1)
     v1 = math.fsum((x - m1) ** 2 for x in samples1) / (n1 - 1)
     se = math.sqrt((v0 / n0) + (v1 / n1))
-    abs_t = 0.0 if se == 0.0 else abs((m0 - m1) / se)
+    if se == 0.0:
+        abs_t = 0.0 if m0 == m1 else math.inf
+    else:
+        abs_t = abs((m0 - m1) / se)
     return abs_t, m0, m1, math.sqrt(v0), math.sqrt(v1)
 
 
@@ -186,7 +190,12 @@ def run_dudect_test(
         abs_t, m0, m1, sd0, sd1 = compute_welch_t_abs(samples0, samples1)
         cropped0, cropped1 = [float(x) for x in samples0], [float(x) for x in samples1]
 
-    verdict = "PASS" if abs_t < threshold else "WARN/INVESTIGATE"
+    if sd0 == 0.0 and sd1 == 0.0:
+        verdict = "INCONCLUSIVE" if m0 == m1 else "FAIL"
+    elif abs_t < threshold:
+        verdict = "PASS"
+    else:
+        verdict = "WARN/INVESTIGATE"
     return DudectPathResult(
         name=name,
         description=description,
@@ -197,8 +206,8 @@ def run_dudect_test(
         mean_ns_class1=round(m1, 2),
         stdev_ns_class0=round(sd0, 2),
         stdev_ns_class1=round(sd1, 2),
-        welch_t_abs=round(abs_t, 4),
-        welch_t_raw_abs=round(raw_t, 4),
+        welch_t_abs=round(abs_t, 4) if math.isfinite(abs_t) else math.inf,
+        welch_t_raw_abs=round(raw_t, 4) if math.isfinite(raw_t) else math.inf,
         threshold=threshold,
         verdict=verdict,
     )
@@ -213,7 +222,8 @@ def run_tec_91011_suite(
     """Execute TEC 91011:2026 / dudect side-channel verification across 3 critical paths.
 
     Paths verified:
-    1. ``wegman_carter_mac_verify``: GF(2^128) MAC verify on 15/16 prefix-matching vs. random byte-0 mismatch tags.
+    1. ``wegman_carter_mac_verify``: Reference pure-Python GF(2^128) MAC verify with fixed message and
+       varying secret keys (TEC 91011:2026 Test case 5; CPython big-int math is not guaranteed constant-time).
     2. ``firewall_qkd_key_id_compare``: HandshakeFirewall constant-time qkd_key_id comparison (tail diff vs. head diff).
     3. ``mlkem1024_decapsulation``: OpenSSL 4 FIPS 203 decapsulation on valid vs. bit-flipped implicit-reject ciphertexts.
     """
@@ -222,23 +232,24 @@ def run_tec_91011_suite(
 
     results: list[DudectPathResult] = []
 
-    # 1. WegmanCarterMAC.verify: identical non-matching control flow with 15-byte prefix match vs byte-0 random
-    wc = WegmanCarterMAC(secrets.token_bytes(32))
+    # 1. WegmanCarterMAC.verify: fixed message, fixed key (Class 0) vs. random secret keys (Class 1)
+    #    matching TEC 91011:2026 Test case 5 (GR 2.1.18-2.1.20). Note: pure-Python _gf128_mul is reference-only.
     msg = b"CLIENT_FINISH|" + secrets.token_bytes(48)
-    valid_tag = wc.tag(msg, seq=0)
-    prefix_match_tag = valid_tag[:-1] + bytes([valid_tag[-1] ^ 0xFF])
-    wc_class0 = [prefix_match_tag] * samples_per_class
-    wc_class1 = [
-        bytes([valid_tag[0] ^ 0xFF]) + secrets.token_bytes(15)
-        for _ in range(samples_per_class)
-    ]
+    fixed_wc = WegmanCarterMAC(secrets.token_bytes(32))
+    fixed_tag = fixed_wc.tag(msg, seq=0)
+    fixed_bad_tag = fixed_tag[:-1] + bytes([fixed_tag[-1] ^ 0xFF])
+    wc_class0 = [(fixed_wc, fixed_bad_tag)] * samples_per_class
+    wc_class1: list[tuple[WegmanCarterMAC, bytes]] = []
+    for _ in range(samples_per_class):
+        rnd_wc = WegmanCarterMAC(secrets.token_bytes(32))
+        wc_class1.append((rnd_wc, fixed_bad_tag))
     results.append(
         run_dudect_test(
             name="wegman_carter_mac_verify",
-            description="WegmanCarterMAC.verify (fixed 15/16-byte prefix match vs. random mismatched tag)",
+            description="WegmanCarterMAC.verify reference (fixed key vs. random secret keys, fixed msg)",
             class0_inputs=wc_class0,
             class1_inputs=wc_class1,
-            target_fn=lambda tag: wc.verify(msg, 0, tag),
+            target_fn=lambda pair: pair[0].verify(msg, 0, pair[1]),
             warmup_samples=warmup_samples,
             threshold=threshold,
         )
