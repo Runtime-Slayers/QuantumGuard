@@ -90,7 +90,7 @@ def _load_or_init_identity(
         )
     seed = secrets.token_bytes(32)
     path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     fd = os.open(str(path), flags, 0o600)
     try:
         os.write(fd, seed)

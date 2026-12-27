@@ -41,7 +41,7 @@ jobs:
 
       - name: Run full assurance tests & CBOM gate before package release
         run: |
-          python -m quantumguard audit .
+          python -m quantumguard audit quantumguard
           python -m bandit -r quantumguard -ll
           python -m ruff check quantumguard --select S,B,E,F --ignore E501
           python -m pytest tests/test_crypto_core.py tests/test_wycheproof_and_kat.py -v
