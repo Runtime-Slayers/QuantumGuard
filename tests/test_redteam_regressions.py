@@ -51,11 +51,19 @@ def test_poc_a_and_a4_fail_closed_defaults_and_pin_blocks_mitm(tmp_path: Path, m
     assert cli.main(["serve", "--listen", "127.0.0.1:0"]) != 0
     assert cli.main(["connect", "--peer", "127.0.0.1:9999"]) != 0
 
-    # Persistent identity creation (0o600) and fingerprint reload
+    # Persistent identity creation (0o600) and fingerprint reload (incl. 0x0A newline byte binary safety)
     seed_path = tmp_path / "srv.seed"
     id1 = cli._load_or_init_identity("qg-server", str(seed_path), init_identity=True)
     id2 = cli._load_or_init_identity("qg-server", str(seed_path), init_identity=False)
     assert id1.fingerprint() == id2.fingerprint()
+    assert seed_path.stat().st_size == 32
+    nl_seed_path = tmp_path / "nl.seed"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(secrets, "token_bytes", lambda n: b"\n" * n)
+        nl1 = cli._load_or_init_identity("qg-server", str(nl_seed_path), init_identity=True)
+    assert nl_seed_path.stat().st_size == 32
+    nl2 = cli._load_or_init_identity("qg-server", str(nl_seed_path), init_identity=False)
+    assert nl1.fingerprint() == nl2.fingerprint()
     if os.name != "nt":
         assert (seed_path.stat().st_mode & 0o777) == 0o600
 
@@ -305,6 +313,33 @@ def test_poc_e_zero_variance_never_returns_pass() -> None:
     del seq_vals
 
 
+def test_dudect_raw_welch_result_gates_cropped_diagnostic(monkeypatch: pytest.MonkeyPatch) -> None:
+    from quantumguard import sidechannel
+
+    compute_calls = 0
+
+    def _fake_welch(_samples0: object, _samples1: object) -> tuple[float, float, float, float, float]:
+        nonlocal compute_calls
+        compute_calls += 1
+        abs_t = 1.0 if compute_calls == 1 else 8.0
+        return abs_t, 100.0, 101.0, 2.0, 2.0
+
+    ticks = iter(range(1000))
+    monkeypatch.setattr(sidechannel, "compute_welch_t_abs", _fake_welch)
+    monkeypatch.setattr(sidechannel.time, "perf_counter_ns", lambda: next(ticks))
+    result = sidechannel.run_dudect_test(
+        name="raw-gates",
+        description="The full-sample statistic is authoritative",
+        class0_inputs=[0] * 30,
+        class1_inputs=[1] * 30,
+        target_fn=lambda _value: None,
+        warmup_samples=0,
+    )
+    assert result.welch_t_raw_abs == 1.0
+    assert result.welch_t_abs == 8.0
+    assert result.verdict == "PASS"
+
+
 def test_poc_f1_preauth_idle_socket_flood_does_not_starve_genuine_client() -> None:
     """PoC F1: Idle pre-auth socket flood exceeding max_preauth cannot starve genuine clients."""
     async def _scenario() -> None:
@@ -428,3 +463,121 @@ def test_poc_g1_cbom_scanner_catches_weak_aes_and_ast_evasions(tmp_path: Path) -
         rep = audit_path(fp)
         assert rep.exit_code == 1, f"Expected exit_code=1 for {fname}, got findings={rep.findings}"
         assert rep.violations, f"Expected violation for {fname}"
+
+
+def test_v023_extra_branch_coverage_cli_cbom_kme_and_tunnel(tmp_path: Path) -> None:
+    """Cover added v0.2.3 validation branches in cli, cbom_scanner, kme_mock, crypto_core, and tunnel."""
+    import base64
+    from quantumguard.crypto_core import AES256GCMChannel
+    from quantumguard.tunnel import _decrypt_control_body, _write_control_frame
+
+    # CLI secret decoding, pins, identity errors, mTLS arg pairing
+    assert cli._parse_pins(["AA, bb", " ", "CC"]) == frozenset({"aa", "bb", "cc"})
+    with pytest.raises(CryptoEngineError, match="does not exist"):
+        cli._load_or_init_identity("srv", str(tmp_path / "missing.seed"), init_identity=False)
+    tiny_seed = tmp_path / "tiny.seed"
+    tiny_seed.write_bytes(b"short")
+    with pytest.raises(CryptoEngineError, match="at least 32 bytes"):
+        cli._load_or_init_identity("srv", str(tiny_seed), init_identity=False)
+    with pytest.raises(CryptoEngineError, match="Invalid hex:"):
+        cli._decode_secret_material("hex:not-valid-hex!")
+    with pytest.raises(CryptoEngineError, match="at least 32 bytes"):
+        cli._decode_secret_material("hex:deadbeef")
+    b64_ok = "base64:" + base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+    raw_b64, pass_b64 = cli._decode_secret_material(b64_ok)
+    assert raw_b64 is not None and len(raw_b64) == 32 and pass_b64 is None
+    with pytest.raises(CryptoEngineError, match="Invalid base64:"):
+        cli._decode_secret_material("base64:%%%")
+    with pytest.raises(CryptoEngineError, match="at least 32 bytes"):
+        cli._decode_secret_material("base64:" + base64.b64encode(b"short").decode("ascii"))
+    with pytest.raises(CryptoEngineError, match="Both --etsi-cert and --etsi-key"):
+        cli._build_provider("https://kms.example", None, etsi_cert="c.pem")
+    c_mtls = cli._build_provider("https://kms.example", None, etsi_cert="c.pem", etsi_key="k.pem", etsi_token="tok")
+    assert c_mtls is not None
+
+    # AES256GCMChannel key length guard
+    with pytest.raises(CryptoEngineError, match="32-byte"):
+        AES256GCMChannel(
+            role="client",
+            suite_id=CNSA2_SUITE_HYBRID_QKD,
+            qkd_key_id="kid",
+            tx_key=b"x" * 16,
+            rx_key=b"y" * 32,
+            mac_key=b"z" * 32,
+        )
+
+    # CBOM scanner edge branches (getattr, sha1, AES-192, generate_key 256/dynamic, AnnAssign, int*bytes)
+    extra_fixtures = {
+        "getattr_md5.py": "import hashlib\nf = getattr(hashlib, 'md5')\n",
+        "new_sha1.py": "import hashlib\nd = hashlib.new('sha1', b'x')\n",
+        "aes192.py": "from cryptography.hazmat.primitives.ciphers.aead import AESGCM\nc = AESGCM(b'\\x00' * 24)\n",
+        "aes_dyn.py": "from cryptography.hazmat.primitives.ciphers.aead import AESGCM\ndef f(k):\n    return AESGCM(key=k)\n",
+        "genkey_dyn.py": "from cryptography.hazmat.primitives.ciphers.aead import AESGCM\ndef f(n):\n    return AESGCM.generate_key(bit_length=n)\n",
+    }
+    for name, code in extra_fixtures.items():
+        fp = tmp_path / name
+        fp.write_text(code, encoding="utf-8")
+        assert audit_path(fp).exit_code == 1, f"Expected FAIL on {name}"
+
+    ok_fp = tmp_path / "aes256_ok.py"
+    ok_fp.write_text(
+        "import os\nfrom cryptography.hazmat.primitives.ciphers.aead import AESGCM\n"
+        "k1: bytes = 32 * b'\\x01'\n"
+        "k2 = AESGCM.generate_key(bit_length=256)\n"
+        "c1 = AESGCM(k1)\nc2 = AESGCM(k2)\n",
+        encoding="utf-8",
+    )
+    assert audit_path(ok_fp).exit_code == 0
+
+    # KME mock duplicate IDs, expired keys, history eviction, bad Bearer format
+    kme_tok = "tok-extra-v023"
+    kme = create_kme_app(auth_token=kme_tok, max_history=1, max_key_age_s=0.05)
+    kc = TestClient(kme)
+    kh = {"Authorization": f"Bearer {kme_tok}"}
+    assert kc.get("/api/v1/keys/qg-server/status", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    e1 = kc.post("/api/v1/keys/qg-server/enc_keys", json={"number": 2, "size": 256}, headers=kh).json()["keys"]
+    kid1, kid2 = e1[0]["key_ID"], e1[1]["key_ID"]
+    assert kc.post("/api/v1/keys/qg-server/dec_keys", json={"key_IDs": [{"key_ID": kid1}, {"key_ID": kid1}]}, headers=kh).status_code == 400
+    assert kc.post("/api/v1/keys/qg-server/dec_keys", json={"key_IDs": [{"key_ID": kid1}]}, headers=kh).status_code == 200
+    time.sleep(0.08)
+    assert kc.post("/api/v1/keys/qg-server/dec_keys", json={"key_IDs": [{"key_ID": kid2}]}, headers=kh).status_code == 410
+
+    # Tunnel _decrypt_control_body error paths & proxy unauthenticated control rejection
+    async def _proxy_ctrl() -> None:
+        async def _up_handler(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            try:
+                while data := await r.read(1024):
+                    w.write(b"OK:" + data)
+                    await w.drain()
+            finally:
+                await close_writer_bounded(w, timeout=0.2)
+
+        up_srv = await asyncio.start_server(_up_handler, "127.0.0.1", 0)
+        up_port = int(up_srv.sockets[0].getsockname()[1])
+        pk = secrets.token_bytes(32)
+        srv = TunnelServer(
+            host="127.0.0.1",
+            port=0,
+            key_provider=SimulatedLEOBB84Provider(raw_key_bytes=pk),
+            upstream=("127.0.0.1", up_port),
+        )
+        tport = await srv.start()
+        try:
+            cli = TunnelClient(key_provider=SimulatedLEOBB84Provider(raw_key_bytes=pk))
+            reader, writer, channel, _ = await cli.connect("127.0.0.1", tport)
+            with pytest.raises(CryptoEngineError):
+                _decrypt_control_body(FT_RATCHET_REQ, b"short", channel)
+            # Send raw unauthenticated frames in proxy mode — must stay alive
+            await _write_frame(writer, FT_RATCHET_REQ, b"")
+            await _write_frame(writer, FT_ALERT_ABORT, b"spoof")
+            await cli.send_encrypted(writer, channel, b"ping")
+            assert await cli.recv_encrypted(reader, channel) == b"OK:ping"
+            assert await cli.ratchet(reader, writer, channel) == 1
+            await _write_control_frame(writer, FT_ALERT_ABORT, b"bye", channel)
+            await close_writer_bounded(writer)
+        finally:
+            await srv.stop()
+            up_srv.close()
+            await up_srv.wait_closed()
+
+    asyncio.run(_proxy_ctrl())

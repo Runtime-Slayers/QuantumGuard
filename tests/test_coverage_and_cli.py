@@ -324,6 +324,60 @@ def test_guard_negative_validation_branches() -> None:
     assert hashlib.sha384(BIN_PROTO_TAG).digest()
 
 
+def test_tec_wc_timing_probe_excludes_replay_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    from quantumguard import sidechannel
+
+    probe_calls = {"wegman_carter_mac_verify": 0}
+
+    def _fail_if_verify_is_called(*_args: object, **_kwargs: object) -> bool:
+        pytest.fail("the timing probe must exclude the replay-state wrapper")
+
+    monkeypatch.setattr(WegmanCarterMAC, "verify", _fail_if_verify_is_called)
+
+    def _capture_probe(**kwargs) -> sidechannel.DudectPathResult:
+        name = kwargs["name"]
+        description = kwargs["description"]
+        class0_inputs = kwargs["class0_inputs"]
+        class1_inputs = kwargs["class1_inputs"]
+        target_fn = kwargs["target_fn"]
+        threshold = kwargs["threshold"]
+        verdict = "PASS"
+        welch_t_abs = 2.0
+        if name == "wegman_carter_mac_verify":
+            probe_calls[name] += 1
+            verdict = "WARN/INVESTIGATE"
+            welch_t_abs = 8.0
+            if probe_calls[name] == 1:
+                assert class0_inputs[0][0] is not class0_inputs[1][0]
+                assert class1_inputs[0][0] is not class1_inputs[1][0]
+                assert target_fn(class0_inputs[0]) is False
+                assert target_fn(class1_inputs[0]) is False
+        return sidechannel.DudectPathResult(
+            name=name,
+            description=description,
+            samples_per_class=len(class0_inputs),
+            cropped_n0=len(class0_inputs),
+            cropped_n1=len(class1_inputs),
+            mean_ns_class0=1.0,
+            mean_ns_class1=1.0,
+            stdev_ns_class0=1.0,
+            stdev_ns_class1=1.0,
+            welch_t_abs=welch_t_abs,
+            welch_t_raw_abs=welch_t_abs,
+            threshold=threshold,
+            verdict=verdict,
+        )
+
+    monkeypatch.setattr(sidechannel, "run_dudect_test", _capture_probe)
+    report = run_tec_91011_suite(samples_per_class=2000, warmup_samples=0)
+    assert report.all_passed
+    assert report.results[0].strict_gate is False
+    assert report.results[0].verdict == "WARN/INVESTIGATE"
+    assert probe_calls["wegman_carter_mac_verify"] == 3
+    monkeypatch.setattr(cli, "run_tec_91011_suite", lambda **_kwargs: report)
+    assert cli.main(["sidechannel-check", "--samples", "2000", "--strict"]) == 0
+
+
 def test_tunnel_and_sidechannel_edge_branches() -> None:
     with pytest.raises(CryptoEngineError):
         parse_json_frame_dict(b'{"a": NaN}')

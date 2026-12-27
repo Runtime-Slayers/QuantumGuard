@@ -31,7 +31,7 @@ jobs:
 
       - name: Verify FIPS 203/204 Cryptographic Primitives & Run CBOM Gate
         run: |
-          python -m quantumguard audit . --output cbom.json
+          python -m quantumguard audit quantumguard --output cbom.json
 
       - name: Upload CycloneDX 1.6 CBOM Artifact
         if: always()

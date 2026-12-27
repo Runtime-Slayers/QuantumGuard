@@ -90,7 +90,7 @@ def _load_or_init_identity(
         )
     seed = secrets.token_bytes(32)
     path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     fd = os.open(str(path), flags, 0o600)
     try:
         os.write(fd, seed)
@@ -462,9 +462,10 @@ def _cmd_sidechannel_check(args: argparse.Namespace) -> int:
         table.add_column("N0/N1 (5-95%)", justify="right")
         table.add_column("Class 0 Mean (ns)", justify="right")
         table.add_column("Class 1 Mean (ns)", justify="right")
-        table.add_column("Welch |t|", justify="right")
-        table.add_column("Raw |t|", justify="right")
+        table.add_column("Cropped |t|", justify="right")
+        table.add_column("Raw |t| (gate)", justify="right")
         table.add_column("Verdict", justify="center")
+        table.add_column("Gate", justify="center")
         for r in report.results:
             style = "bold green" if r.verdict == "PASS" else ("bold red" if r.verdict == "FAIL" else "bold yellow")
             table.add_row(
@@ -475,13 +476,18 @@ def _cmd_sidechannel_check(args: argparse.Namespace) -> int:
                 f"{r.welch_t_abs:.4f}",
                 f"{r.welch_t_raw_abs:.4f}",
                 f"[{style}]{r.verdict}[/{style}]",
+                "strict" if r.strict_gate else "diagnostic",
             )
         console.print(table)
-        verdict_txt = "COMPLIANT" if report.all_passed else "WARN/INVESTIGATE (|t| >= threshold)"
+        verdict_txt = (
+            "STRICT GATES PASSED (reference-only paths are diagnostic)"
+            if report.all_passed
+            else "WARN/INVESTIGATE (strict raw |t| >= threshold)"
+        )
         console.print(
             f"[bold]TEC 91011:2026 Summary:[/] {verdict_txt} | "
             f"Samples/Class: {report.samples_per_class} (warmup {report.warmup_samples}, 5%-95% crop) | "
-            f"Threshold |t| < {report.threshold} | Platform: {report.platform_info}"
+            f"Strict raw threshold |t| < {report.threshold} | Platform: {report.platform_info}"
         )
     if args.strict and not report.all_passed:
         return 1
