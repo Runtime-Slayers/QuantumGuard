@@ -368,7 +368,11 @@ class HandshakeFirewall:
             if len(self.blocked_events) > 1000:
                 self.blocked_events = self.blocked_events[-500:]
 
-    def _register_nonce(self, nonce_hex: str) -> bool:
+    def _is_nonce_seen(self, nonce_hex: str) -> bool:
+        with self._lock:
+            return nonce_hex in self._seen_nonces
+
+    def _commit_nonce(self, nonce_hex: str) -> bool:
         with self._lock:
             if nonce_hex in self._seen_nonces:
                 return False
@@ -379,7 +383,11 @@ class HandshakeFirewall:
                 self._seen_nonces.discard(oldest)
             return True
 
-    def _register_qkd_id(self, qkd_key_id: str) -> bool:
+    def _is_qkd_id_seen(self, qkd_key_id: str) -> bool:
+        with self._lock:
+            return qkd_key_id in self._seen_qkd_ids
+
+    def _commit_qkd_id(self, qkd_key_id: str) -> bool:
         with self._lock:
             if qkd_key_id in self._seen_qkd_ids:
                 return False
@@ -389,6 +397,13 @@ class HandshakeFirewall:
                 oldest = self._qkd_order.popleft()
                 self._seen_qkd_ids.discard(oldest)
             return True
+
+    # Backwards-compatible aliases kept for internal callers/tests.
+    def _register_nonce(self, nonce_hex: str) -> bool:
+        return self._commit_nonce(nonce_hex)
+
+    def _register_qkd_id(self, qkd_key_id: str) -> bool:
+        return self._commit_qkd_id(qkd_key_id)
 
     def _validate_client_hello_fields(
         self,
@@ -438,7 +453,8 @@ class HandshakeFirewall:
                 f"Expected {RFC10024_SECP384_MLKEM1024_SHARE_BYTES} B share, got {len(share_bytes)} B",
             )
 
-        if not self._register_nonce(nonce_hex):
+        # Fix C2: Read-only replay checks BEFORE signature verification; commit only after full verification.
+        if self._is_nonce_seen(nonce_hex):
             raise DowngradeBlockedError("ERR_NONCE_REPLAY", f"Replayed client nonce detected: {nonce_hex[:16]}...")
 
         if (
@@ -449,6 +465,7 @@ class HandshakeFirewall:
         ):
             raise DowngradeBlockedError("ERR_STALE_TIMESTAMP", "Handshake timestamp outside replay skew window")
 
+        canonical_kid: str | None = None
         if suite == CNSA2_SUITE_HYBRID_QKD:
             if not isinstance(qkd_key_id, str) or not qkd_key_id:
                 raise DowngradeBlockedError("ERR_MISSING_QKD_KEY_ID", "Hybrid QKD suite requires non-empty qkd_key_id")
@@ -459,7 +476,7 @@ class HandshakeFirewall:
             if parsed_kid.int == 0:
                 raise DowngradeBlockedError("ERR_MISSING_QKD_KEY_ID", "Hybrid QKD suite rejects all-zero qkd_key_id")
             canonical_kid = str(parsed_kid)
-            if not self._register_qkd_id(canonical_kid):
+            if self._is_qkd_id_seen(canonical_kid):
                 raise DowngradeBlockedError("ERR_QKD_KEY_ID_REPLAY", f"Reused/swapped qkd_key_id blocked: {canonical_kid}")
 
         if len(pk_bytes) != MLDSA87_PK_BYTES or len(sig_bytes) != MLDSA87_SIG_BYTES:
@@ -471,6 +488,12 @@ class HandshakeFirewall:
                 raise DowngradeBlockedError("ERR_UNTRUSTED_IDENTITY", f"Client fingerprint {fp} not pinned")
 
         IdentityKeyPair.verify_with_public_bytes(pk_bytes, sig_bytes, signed_payload)
+
+        # Atomically commit nonce and QKD key_ID only after signature verification passes.
+        if not self._commit_nonce(nonce_hex):
+            raise DowngradeBlockedError("ERR_NONCE_REPLAY", f"Replayed client nonce detected: {nonce_hex[:16]}...")
+        if canonical_kid is not None and not self._commit_qkd_id(canonical_kid):
+            raise DowngradeBlockedError("ERR_QKD_KEY_ID_REPLAY", f"Reused/swapped qkd_key_id blocked: {canonical_kid}")
 
     def inspect_client_hello(self, msg: dict[str, Any]) -> FirewallDecision:
         """Validate JSON/dict ClientHello against strict CNSA 2.0 + RFC 10024 + PP-26-4956 policy."""

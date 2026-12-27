@@ -11,14 +11,20 @@ Allows engineers, reviewers, and auditors to:
 
 from __future__ import annotations
 
+import asyncio
+from collections import deque
+import hmac
+import os
 import re
 import secrets
 import tempfile
+import threading
+import time
 import unicodedata
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 
@@ -29,9 +35,17 @@ from quantumguard.tunnel import TunnelClient, TunnelServer
 
 app = FastAPI(
     title="QuantumGuard CNSA 2.0 + ETSI 014 Console",
-    version="0.2.2",
+    version="0.2.3",
     description="Live CNSA 2.0 Hybrid PQC + ETSI GS QKD 014 Transport, Downgrade Firewall & CBOM Gate",
 )
+
+_DASHBOARD_TOKEN: str = os.environ.get("QUANTUMGUARD_DASHBOARD_TOKEN") or secrets.token_urlsafe(32)
+app.state.dashboard_token = _DASHBOARD_TOKEN
+_ATTACK_TEST_SEMAPHORE = asyncio.Semaphore(1)
+_ATTACK_RATE_LOCK = threading.Lock()
+_ATTACK_RATE_BUCKETS: dict[str, deque[float]] = {}
+_ATTACK_RATE_LIMIT_PER_MIN = 6
+_ATTACK_MAX_N = 300
 
 MAX_HTTP_BODY_BYTES: int = 256 * 1024  # 256 KiB ceiling prior to JSON decoding
 
@@ -188,7 +202,7 @@ class HandshakeRequest(BaseModel):
 class AttackRequest(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
-    n_attacks: int = Field(default=120, ge=6, le=2000)
+    n_attacks: int = Field(default=120, ge=6, le=_ATTACK_MAX_N)
     seed: int = Field(default=42)
 
 
@@ -384,22 +398,45 @@ async def api_handshake(req: HandshakeRequest) -> dict[str, Any]:
 
 
 @app.post("/api/attack-test")
-async def api_attack_test(req: AttackRequest) -> dict[str, Any]:
-    provider = SimulatedLEOBB84Provider(kms_pool_secret=secrets.token_bytes(32))
-    server = TunnelServer(host="127.0.0.1", port=0, key_provider=provider)
-    port = await server.start()
-    try:
-        report = await run_attack_suite_async("127.0.0.1", port, n_attacks=req.n_attacks, seed=req.seed)
-        return {
-            "target": report.target,
-            "total_attacks": report.total_attacks,
-            "blocked_attacks": report.blocked_attacks,
-            "bypassed_attacks": report.bypassed_attacks,
-            "duration_sec": report.duration_sec,
-            "breakdown_by_vector": report.breakdown_by_vector,
-        }
-    finally:
-        await server.stop()
+async def api_attack_test(req: AttackRequest, request: Request) -> dict[str, Any]:
+    # Fix F4: Require dashboard token, per-IP rate limit, and single-concurrency cap.
+    expected = app.state.dashboard_token
+    provided = request.headers.get("x-quantumguard-token", "").strip()
+    if not provided:
+        auth_hdr = request.headers.get("authorization", "")
+        if auth_hdr.startswith("Bearer "):
+            provided = auth_hdr[len("Bearer ") :].strip()
+    if not expected or not provided or not hmac.compare_digest(
+        provided.encode("utf-8"), expected.encode("utf-8")
+    ):
+        raise HTTPException(status_code=401, detail="Missing or invalid dashboard auth token")
+
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    with _ATTACK_RATE_LOCK:
+        bucket = _ATTACK_RATE_BUCKETS.setdefault(client_ip, deque())
+        while bucket and (now - bucket[0]) > 60.0:
+            bucket.popleft()
+        if len(bucket) >= _ATTACK_RATE_LIMIT_PER_MIN:
+            raise HTTPException(status_code=429, detail="Rate limit exceeded for /api/attack-test")
+        bucket.append(now)
+
+    async with _ATTACK_TEST_SEMAPHORE:
+        provider = SimulatedLEOBB84Provider(kms_pool_secret=secrets.token_bytes(32))
+        server = TunnelServer(host="127.0.0.1", port=0, key_provider=provider)
+        port = await server.start()
+        try:
+            report = await run_attack_suite_async("127.0.0.1", port, n_attacks=req.n_attacks, seed=req.seed)
+            return {
+                "target": report.target,
+                "total_attacks": report.total_attacks,
+                "blocked_attacks": report.blocked_attacks,
+                "bypassed_attacks": report.bypassed_attacks,
+                "duration_sec": report.duration_sec,
+                "breakdown_by_vector": report.breakdown_by_vector,
+            }
+        finally:
+            await server.stop()
 
 
 @app.post("/api/audit-snippet")
