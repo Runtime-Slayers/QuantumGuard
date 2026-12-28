@@ -254,39 +254,9 @@ def run_suite_a_sidechannel(samples_per_class: int = 10_000, warmup: int = 1000)
         )
     )
 
-    # A3. ML-DSA-87 signing: fixed 4 KB all-zero vs random 4 KB (isolates secret/input branching)
-    sk_dsa = mldsa.MLDSA87PrivateKey.generate()
-    msg_zero_4k = b"\x00" * 4096
-    a3_c0 = [msg_zero_4k] * samples_per_class
-    a3_c1 = [secrets.token_bytes(4096) for _ in range(samples_per_class)]
-    rows.append(
-        _dudect_extended(
-            name="mldsa87_sign_fixed_4kb",
-            description="OpenSSL 4 FIPS 204 ML-DSA-87 sign (fixed 4 KB zeros vs random 4 KB payload)",
-            class0_inputs=a3_c0,
-            class1_inputs=a3_c1,
-            target_fn=sk_dsa.sign,
-            warmup_samples=max(200, warmup // 2),
-            diagnosis_hint="ML-DSA-87 uses Fiat-Shamir with aborts (rejection sampling). Loop count depends on message digest hash mu (public), not secret key leakage alone unless correlated with sk.",
-        )
-    )
-
-    # A4. ML-DSA-87 signing: randomized message lengths 64 B vs 64 B..16 KB (as requested)
-    a4_c0 = [b"\x42" * 64 for _ in range(samples_per_class)]
-    a4_c1 = [secrets.token_bytes(rng.randint(64, 16384)) for _ in range(samples_per_class)]
-    rows.append(
-        _dudect_extended(
-            name="mldsa87_sign_varlen_64b_16kb",
-            description="OpenSSL 4 FIPS 204 ML-DSA-87 sign (fixed 64 B vs randomized 64 B..16 KB lengths)",
-            class0_inputs=a4_c0,
-            class1_inputs=a4_c1,
-            target_fn=sk_dsa.sign,
-            warmup_samples=max(200, warmup // 2),
-            diagnosis_hint="Expected non-constant-time across variable message lengths (SHAKE256 mu-hashing scales linearly with message size; message length is public metadata, not a secret-key leak).",
-        )
-    )
-
-    # A5. AES-256-GCM decrypt (uniform bool wrapper): valid vs tag byte 0 flipped
+    # A3/A4. AES-GCM verification probes run before the expensive signing workloads so
+    # host CPU thermal/frequency drift does not dominate the tag-position comparison.
+    # AES-256-GCM decrypt (uniform bool wrapper): valid vs tag byte 0 flipped
     gcm_key = secrets.token_bytes(32)
     gcm_nonce = secrets.token_bytes(12)
     gcm_aad = b"QG2-ASSOC-DATA"
@@ -320,7 +290,7 @@ def run_suite_a_sidechannel(samples_per_class: int = 10_000, warmup: int = 1000)
         )
     )
 
-    # A6. AES-256-GCM invalid tag byte 0 vs last byte (isolates tag comparison constant-time)
+    # AES-256-GCM invalid tag byte 0 vs last byte (isolates tag comparison constant-time)
     rows.append(
         _dudect_extended(
             name="aes256gcm_verify_tag_byte0_vs_last",
@@ -330,6 +300,38 @@ def run_suite_a_sidechannel(samples_per_class: int = 10_000, warmup: int = 1000)
             target_fn=_aes_verify_bool,
             warmup_samples=warmup,
             diagnosis_hint="Non-zero |t| between tag byte 0 and byte 15 would indicate early-exit tag comparison in OpenSSL.",
+        )
+    )
+
+    # A5. ML-DSA-87 signing: fixed 4 KB all-zero vs random 4 KB (isolates secret/input branching)
+    sk_dsa = mldsa.MLDSA87PrivateKey.generate()
+    msg_zero_4k = b"\x00" * 4096
+    a5_c0 = [msg_zero_4k] * samples_per_class
+    a5_c1 = [secrets.token_bytes(4096) for _ in range(samples_per_class)]
+    rows.append(
+        _dudect_extended(
+            name="mldsa87_sign_fixed_4kb",
+            description="OpenSSL 4 FIPS 204 ML-DSA-87 sign (fixed 4 KB zeros vs random 4 KB payload)",
+            class0_inputs=a5_c0,
+            class1_inputs=a5_c1,
+            target_fn=sk_dsa.sign,
+            warmup_samples=max(200, warmup // 2),
+            diagnosis_hint="ML-DSA-87 uses Fiat-Shamir with aborts (rejection sampling). Loop count depends on message digest hash mu (public), not secret key leakage alone unless correlated with sk.",
+        )
+    )
+
+    # A6. ML-DSA-87 signing: randomized message lengths 64 B vs 64 B..16 KB (as requested)
+    a6_c0 = [b"\x42" * 64 for _ in range(samples_per_class)]
+    a6_c1 = [secrets.token_bytes(rng.randint(64, 16384)) for _ in range(samples_per_class)]
+    rows.append(
+        _dudect_extended(
+            name="mldsa87_sign_varlen_64b_16kb",
+            description="OpenSSL 4 FIPS 204 ML-DSA-87 sign (fixed 64 B vs randomized 64 B..16 KB lengths)",
+            class0_inputs=a6_c0,
+            class1_inputs=a6_c1,
+            target_fn=sk_dsa.sign,
+            warmup_samples=max(200, warmup // 2),
+            diagnosis_hint="Expected non-constant-time across variable message lengths (SHAKE256 mu-hashing scales linearly with message size; message length is public metadata, not a secret-key leak).",
         )
     )
 

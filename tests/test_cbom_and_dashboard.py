@@ -104,9 +104,12 @@ def test_fastapi_dashboard_endpoints() -> None:
         assert fj["hybrid_share_bytes"] == 1665
         assert fj["roundtrip_ok"] is True
 
+        auth_headers = {"X-QuantumGuard-Token": app.state.dashboard_token}
+
         hs = client.post(
             "/api/handshake",
             json={"payload": "TestConsoleFrame", "altitude_km": 500.0, "elevation_deg": 40.0},
+            headers=auth_headers,
         )
         assert hs.status_code == 200
         hsj = hs.json()
@@ -117,7 +120,7 @@ def test_fastapi_dashboard_endpoints() -> None:
         atk = client.post(
             "/api/attack-test",
             json={"n_attacks": 60, "seed": 7},
-            headers={"X-QuantumGuard-Token": app.state.dashboard_token},
+            headers=auth_headers,
         )
         assert atk.status_code == 200
         ak = atk.json()
@@ -131,6 +134,7 @@ def test_fastapi_dashboard_endpoints() -> None:
                 "filename": "vuln.py",
                 "code": "from cryptography.hazmat.primitives.asymmetric import rsa\nrsa.generate_private_key(65537, 2048)\n",
             },
+            headers=auth_headers,
         )
         assert bad_audit.status_code == 200
         assert bad_audit.json()["quantumguard_policy_verdict"]["status"] == "FAIL"
@@ -141,6 +145,7 @@ def test_fastapi_dashboard_endpoints() -> None:
                 "filename": "clean.py",
                 "code": "from cryptography.hazmat.primitives.asymmetric import mlkem\nmlkem.MLKEM1024PrivateKey.generate()\n",
             },
+            headers=auth_headers,
         )
         assert good_audit.status_code == 200
         assert good_audit.json()["quantumguard_policy_verdict"]["status"] == "PASS"
