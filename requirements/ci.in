@@ -1,7 +1,7 @@
 # Full CI dependency set: build + runtime + dev + bench + exact CI pins.
 setuptools>=68.0
 wheel
-build==1.5.0
+build==1.6.1
 twine==7.0.0
 # Runtime
 cryptography>=50.0.0
