@@ -16,9 +16,12 @@ consumed stores (never evicting unconsumed keys), strict Pydantic v2 validation,
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from collections import deque
+from contextlib import asynccontextmanager
 import hmac
+import logging
 import os
 import re
 import secrets
@@ -32,6 +35,21 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from quantumguard.crypto_core import compute_leo_decoy_bb84_telemetry, generate_uuidv7
 from quantumguard.dashboard import SecurityHardeningASGIMiddleware
+from quantumguard.tunnel import install_emfile_exception_handler, make_throttled_logger
+
+_logger = logging.getLogger(__name__)
+_kme_log_throttled = make_throttled_logger(_logger, interval_sec=5.0)
+
+
+@asynccontextmanager
+async def _kme_lifespan(_app: FastAPI):
+    loop = asyncio.get_running_loop()
+    prev_handler = install_emfile_exception_handler(loop, _kme_log_throttled)
+    try:
+        yield
+    finally:
+        if not loop.is_closed():
+            loop.set_exception_handler(prev_handler)
 
 _SAE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
@@ -223,6 +241,7 @@ def create_kme_app(
         title="QuantumGuard ETSI GS QKD 014 Mock KME",
         version="0.2.3",
         description="ETSI GS QKD 014 v1.1.1 REST Key Management Entity Mock Server",
+        lifespan=_kme_lifespan,
     )
     resolved_token = auth_token or os.environ.get("QUANTUMGUARD_KME_TOKEN")
     if require_auth and not resolved_token:

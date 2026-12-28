@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import Callable
+from contextlib import asynccontextmanager
 import hmac
+import logging
 import os
 import re
 import secrets
@@ -31,12 +34,33 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator
 from quantumguard.cbom_scanner import audit_path, generate_cyclonedx_cbom
 from quantumguard.crypto_core import SimulatedLEOBB84Provider, close_writer_bounded, verify_fips_sizes
 from quantumguard.guard import run_attack_suite_async
-from quantumguard.tunnel import TunnelClient, TunnelServer
+from quantumguard.tunnel import (
+    TunnelClient,
+    TunnelServer,
+    install_emfile_exception_handler,
+    make_throttled_logger,
+)
+
+_logger = logging.getLogger(__name__)
+_dashboard_log_throttled = make_throttled_logger(_logger, interval_sec=5.0)
+
+
+@asynccontextmanager
+async def _dashboard_lifespan(_app: FastAPI):
+    loop = asyncio.get_running_loop()
+    prev_handler = install_emfile_exception_handler(loop, _dashboard_log_throttled)
+    try:
+        yield
+    finally:
+        if not loop.is_closed():
+            loop.set_exception_handler(prev_handler)
+
 
 app = FastAPI(
     title="QuantumGuard CNSA 2.0 + ETSI 014 Console",
     version="0.2.3",
     description="Live CNSA 2.0 Hybrid PQC + ETSI GS QKD 014 Transport, Downgrade Firewall & CBOM Gate",
+    lifespan=_dashboard_lifespan,
 )
 
 _DASHBOARD_TOKEN: str = os.environ.get("QUANTUMGUARD_DASHBOARD_TOKEN") or secrets.token_urlsafe(32)
@@ -123,7 +147,7 @@ def _attach_security_headers(response: Response) -> Response:
 
 
 class SecurityHardeningASGIMiddleware:
-    """Pure ASGI middleware enforcing 256 KiB raw HTTP body limits and defensive headers."""
+    """Pure ASGI middleware enforcing auth-before-body, 256 KiB limits, read timeouts & defensive headers."""
 
     _SECURITY_HEADER_PAIRS: tuple[tuple[bytes, bytes], ...] = (
         (b"x-content-type-options", b"nosniff"),
@@ -139,8 +163,32 @@ class SecurityHardeningASGIMiddleware:
         ),
     )
 
-    def __init__(self, asgi_app: Any) -> None:
+    def __init__(
+        self,
+        asgi_app: Any,
+        *,
+        protected_mutating_paths: frozenset[str] = frozenset(),
+        token_getter: Callable[[], str | None] | None = None,
+        body_read_timeout_sec: float = 5.0,
+    ) -> None:
         self.asgi_app = asgi_app
+        self._protected_mutating_paths = protected_mutating_paths
+        self._token_getter = token_getter
+        self._body_read_timeout_sec = max(0.05, body_read_timeout_sec)
+
+    @staticmethod
+    def _extract_token(raw_headers: list[tuple[bytes, bytes]]) -> str:
+        provided = ""
+        auth_hdr = ""
+        for hk, hv in raw_headers:
+            kl = hk.lower()
+            if kl == b"x-quantumguard-token":
+                provided = hv.decode("latin-1").strip()
+            elif kl == b"authorization":
+                auth_hdr = hv.decode("latin-1")
+        if not provided and auth_hdr.startswith("Bearer "):
+            provided = auth_hdr[len("Bearer ") :].strip()
+        return provided
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") != "http":
@@ -171,11 +219,27 @@ class SecurityHardeningASGIMiddleware:
                 return
 
         app_receive = receive
-        if scope.get("method") in {"POST", "PUT", "PATCH"}:
+        method = scope.get("method")
+        path = scope.get("path", "")
+        if method in {"POST", "PUT", "PATCH"}:
+            # Fix N2: Authenticate protected mutating routes BEFORE reading/buffering any request body.
+            if self._token_getter is not None and path in self._protected_mutating_paths:
+                expected = self._token_getter() or ""
+                provided = self._extract_token(raw_headers)
+                if not expected or not provided or not hmac.compare_digest(
+                    provided.encode("utf-8"), expected.encode("utf-8")
+                ):
+                    await _send_json_error(401, "Missing or invalid dashboard auth token")
+                    return
+
             chunks: list[bytes] = []
             total_len = 0
             while True:
-                msg = await receive()
+                try:
+                    msg = await asyncio.wait_for(receive(), timeout=self._body_read_timeout_sec)
+                except TimeoutError:
+                    await _send_json_error(408, "Request body read timed out")
+                    return
                 if msg["type"] == "http.disconnect":
                     await _send_json_error(400, "Client disconnected while reading request body")
                     return
@@ -214,7 +278,11 @@ class SecurityHardeningASGIMiddleware:
         await self.asgi_app(scope, app_receive, _send_with_headers)
 
 
-app.add_middleware(SecurityHardeningASGIMiddleware)
+app.add_middleware(
+    SecurityHardeningASGIMiddleware,
+    protected_mutating_paths=frozenset({"/api/handshake", "/api/attack-test", "/api/audit-snippet"}),
+    token_getter=lambda: app.state.dashboard_token,
+)
 
 
 class HandshakeRequest(BaseModel):
@@ -284,6 +352,16 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 <div class="wrap">
   <h1>QuantumGuard CNSA 2.0 + ETSI GS QKD 014 Console</h1>
   <div class="sub">Real FIPS 203 ML-KEM-1024 + ECDH P-384 (RFC 10024, 1665 B) + FIPS 204 ML-DSA-87 + Downgrade Firewall + CycloneDX CBOM Gate</div>
+  <div class="card" style="margin-bottom:18px;">
+    <h2>Dashboard Authentication (X-QuantumGuard-Token)</h2>
+    <label for="authToken">Paste the token printed in your CLI startup output (stored only in browser sessionStorage; never embedded in HTML)</label>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <input id="authToken" type="password" autocomplete="off" placeholder="Paste CLI startup auth token..." style="flex:1;min-width:220px;" />
+      <button type="button" style="margin-top:0;" onclick="saveToken()">Save</button>
+      <button type="button" class="danger" style="margin-top:0;" onclick="clearToken()">Clear</button>
+    </div>
+    <div id="authStatus" style="margin-top:8px;"></div>
+  </div>
   <div class="grid">
     <div class="card">
       <h2>1. Live Encrypted Handshake &amp; Echo</h2>
@@ -323,6 +401,55 @@ k2 = ec.generate_private_key(ec.SECP256R1())</textarea>
   </div>
 </div>
 <script>
+const TOKEN_STORAGE_KEY = "qg_dashboard_token";
+
+function getSavedToken() {
+  try {
+    return sessionStorage.getItem(TOKEN_STORAGE_KEY) || "";
+  } catch (_err) {
+    return "";
+  }
+}
+
+function updateAuthBadge() {
+  const hasToken = Boolean(getSavedToken());
+  setBadge("authStatus", hasToken, hasToken ? "TOKEN SAVED IN SESSIONSTORAGE" : "NO TOKEN SET — API CALLS REQUIRE CLI STARTUP TOKEN");
+}
+
+function saveToken() {
+  const val = document.getElementById("authToken").value.trim();
+  try {
+    if (val) {
+      sessionStorage.setItem(TOKEN_STORAGE_KEY, val);
+    } else {
+      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch (_err) {}
+  updateAuthBadge();
+}
+
+function clearToken() {
+  document.getElementById("authToken").value = "";
+  try {
+    sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+  } catch (_err) {}
+  updateAuthBadge();
+}
+
+function authHeaders() {
+  const headers = {"Content-Type": "application/json"};
+  const tok = getSavedToken();
+  if (tok) {
+    headers["X-QuantumGuard-Token"] = tok;
+  }
+  return headers;
+}
+
+function handleUnauthorized(statusId, outEl) {
+  setBadge(statusId, false, "401 UNAUTHORIZED — PASTE CLI STARTUP TOKEN ABOVE");
+  outEl.textContent = "Authentication required (HTTP 401). Copy the Dashboard auth token printed by `quantumguard demo` at startup, paste it into the Dashboard Authentication field above, click Save, and retry.";
+}
+
 function setBadge(elId, ok, text) {
   const el = document.getElementById(elId);
   el.textContent = "";
@@ -337,13 +464,17 @@ async function runHandshake() {
   out.textContent = "Running real TCP socket handshake...";
   const res = await fetch("/api/handshake", {
     method: "POST",
-    headers: {"Content-Type": "application/json"},
+    headers: authHeaders(),
     body: JSON.stringify({
       payload: document.getElementById("hsPayload").value,
       altitude_km: parseFloat(document.getElementById("altKm").value),
       elevation_deg: parseFloat(document.getElementById("elDeg").value)
     })
   });
+  if (res.status === 401) {
+    handleUnauthorized("hsStatus", out);
+    return;
+  }
   const data = await res.json();
   setBadge("hsStatus", res.ok && data.echo_verified, data.echo_verified ? "HANDSHAKE & AES-256-GCM VERIFIED" : "FAILED");
   out.textContent = JSON.stringify(data, null, 2);
@@ -354,11 +485,15 @@ async function runAttacks() {
   out.textContent = "Launching live adversarial probes...";
   const res = await fetch("/api/attack-test", {
     method: "POST",
-    headers: {"Content-Type": "application/json"},
+    headers: authHeaders(),
     body: JSON.stringify({ n_attacks: parseInt(document.getElementById("atkCount").value, 10) })
   });
+  if (res.status === 401) {
+    handleUnauthorized("atkStatus", out);
+    return;
+  }
   const data = await res.json();
-  setBadge("atkStatus", data.bypassed_attacks === 0, data.bypassed_attacks === 0 ? "0 BYPASSES — ALL ATTACKS BLOCKED" : "BYPASS DETECTED");
+  setBadge("atkStatus", res.ok && data.bypassed_attacks === 0, res.ok && data.bypassed_attacks === 0 ? "0 BYPASSES — ALL ATTACKS BLOCKED" : "BYPASS OR ERROR");
   out.textContent = JSON.stringify(data, null, 2);
 }
 
@@ -367,17 +502,26 @@ async function runAudit() {
   out.textContent = "Running AST + regex CBOM scan...";
   const res = await fetch("/api/audit-snippet", {
     method: "POST",
-    headers: {"Content-Type": "application/json"},
+    headers: authHeaders(),
     body: JSON.stringify({
       filename: document.getElementById("cbomFile").value,
       code: document.getElementById("cbomCode").value
     })
   });
+  if (res.status === 401) {
+    handleUnauthorized("cbomStatus", out);
+    return;
+  }
   const data = await res.json();
   const verdict = data.quantumguard_policy_verdict || {};
-  setBadge("cbomStatus", verdict.status === "PASS", "POLICY VERDICT: " + (verdict.status || "ERROR"));
+  setBadge("cbomStatus", res.ok && verdict.status === "PASS", "POLICY VERDICT: " + (verdict.status || "ERROR"));
   out.textContent = JSON.stringify(data, null, 2);
 }
+
+document.addEventListener("DOMContentLoaded", () => {
+  document.getElementById("authToken").value = getSavedToken();
+  updateAuthBadge();
+});
 </script>
 </body>
 </html>

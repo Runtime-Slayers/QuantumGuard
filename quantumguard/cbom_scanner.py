@@ -111,6 +111,39 @@ def _kw_bool(call: ast.Call, kw_name: str) -> bool | None:
     return None
 
 
+_WEAK_ALGO_TOKENS: dict[str, tuple[str, str, str]] = {
+    "md5": ("MD5", "hash", "QG-HASH-001"),
+    "sha1": ("SHA-1", "hash", "QG-HASH-001"),
+    "des": ("DES", "block-cipher", "QG-SYM-WEAK"),
+    "des3": ("3DES", "block-cipher", "QG-SYM-WEAK"),
+    "tripledes": ("3DES", "block-cipher", "QG-SYM-WEAK"),
+    "3des": ("3DES", "block-cipher", "QG-SYM-WEAK"),
+    "rc4": ("RC4/ARC4", "stream-cipher", "QG-SYM-WEAK"),
+    "arc4": ("RC4/ARC4", "stream-cipher", "QG-SYM-WEAK"),
+    "blowfish": ("Blowfish", "block-cipher", "QG-SYM-WEAK"),
+    "cast5": ("CAST5", "block-cipher", "QG-SYM-WEAK"),
+    "ecb": ("AES-ECB", "cipher-mode", "QG-SYM-ECB"),
+    "modeecb": ("AES-ECB", "cipher-mode", "QG-SYM-ECB"),
+}
+
+
+def _match_weak_literal(raw_value: str) -> tuple[str, str, str] | None:
+    norm = raw_value.strip().lower().replace("-", "").replace("_", "")
+    if norm in _WEAK_ALGO_TOKENS:
+        return _WEAK_ALGO_TOKENS[norm]
+    tail = raw_value.strip().rsplit(".", 1)[-1].lower().replace("-", "").replace("_", "")
+    return _WEAK_ALGO_TOKENS.get(tail)
+
+
+@dataclass
+class _Scope:
+    kind: str  # "module", "class", "function", "lambda"
+    name: str
+    key_bits: dict[str, int] = field(default_factory=dict)
+    guard_bits: dict[str, int] = field(default_factory=dict)
+    aliases: dict[str, str] = field(default_factory=dict)
+
+
 class _PythonCryptoVisitor(ast.NodeVisitor):
     """AST visitor detecting real cryptographic primitive usage in Python modules."""
 
@@ -120,8 +153,106 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
         self.findings: list[CryptoFinding] = []
         self.has_mlkem1024 = False
         self.has_mldsa87 = False
-        self.aliases: dict[str, str] = {}
-        self.key_bit_lengths: dict[str, int] = {}
+        self._scopes: list[_Scope] = [_Scope("module", "<module>")]
+        self._class_stack: list[str] = []
+        self._class_self_bits: dict[str, dict[str, int]] = {}
+        self._flagged_lines_rules: set[tuple[int, str]] = set()
+
+    @property
+    def _cur_scope(self) -> _Scope:
+        return self._scopes[-1]
+
+    @property
+    def _cur_class(self) -> str | None:
+        return self._class_stack[-1] if self._class_stack else None
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self._class_stack.append(node.name)
+        self._class_self_bits.setdefault(node.name, {})
+        self._scopes.append(_Scope("class", node.name))
+        try:
+            self.generic_visit(node)
+        finally:
+            self._scopes.pop()
+            self._class_stack.pop()
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._scopes.append(_Scope("function", node.name))
+        try:
+            self.generic_visit(node)
+        finally:
+            self._scopes.pop()
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._scopes.append(_Scope("function", node.name))
+        try:
+            self.generic_visit(node)
+        finally:
+            self._scopes.pop()
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        self._scopes.append(_Scope("lambda", "<lambda>"))
+        try:
+            self.generic_visit(node)
+        finally:
+            self._scopes.pop()
+
+    def _lookup_name_bits(self, name: str) -> int | None:
+        for scope in reversed(self._scopes):
+            if scope.kind == "class":
+                continue
+            if name in scope.key_bits:
+                return scope.key_bits[name]
+            if name in scope.guard_bits:
+                return scope.guard_bits[name]
+        return None
+
+    def _lookup_attr_bits(self, chain: str) -> int | None:
+        for scope in reversed(self._scopes):
+            if scope.kind == "class":
+                continue
+            if chain in scope.key_bits:
+                return scope.key_bits[chain]
+            if chain in scope.guard_bits:
+                return scope.guard_bits[chain]
+        if chain.startswith("self.") and self._cur_class is not None:
+            attr = chain[len("self.") :]
+            return self._class_self_bits.get(self._cur_class, {}).get(attr)
+        return None
+
+    def _store_target_bits(self, tgt: ast.AST, bits: int | None) -> None:
+        if isinstance(tgt, ast.Name):
+            if bits is None:
+                self._cur_scope.key_bits.pop(tgt.id, None)
+            else:
+                self._cur_scope.key_bits[tgt.id] = bits
+        elif isinstance(tgt, ast.Attribute):
+            chain = _attr_chain(tgt)
+            if bits is None:
+                self._cur_scope.key_bits.pop(chain, None)
+                if chain.startswith("self.") and self._cur_class is not None:
+                    self._class_self_bits.setdefault(self._cur_class, {}).pop(chain[len("self.") :], None)
+            else:
+                self._cur_scope.key_bits[chain] = bits
+                if chain.startswith("self.") and self._cur_class is not None:
+                    self._class_self_bits.setdefault(self._cur_class, {})[chain[len("self.") :]] = bits
+
+    def _infer_alias_target(self, expr: ast.AST) -> str | None:
+        if isinstance(expr, (ast.Name, ast.Attribute)):
+            chain = _attr_chain(expr)
+            return self._resolve(chain) if chain else None
+        if isinstance(expr, ast.Call):
+            resolved = self._resolve(_attr_chain(expr.func))
+            if resolved == "importlib.import_module" and expr.args:
+                arg0 = expr.args[0]
+                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                    return arg0.value
+            if _attr_chain(expr.func) == "getattr" and len(expr.args) >= 2:
+                base = self._infer_alias_target(expr.args[0])
+                attr = expr.args[1]
+                if base and isinstance(attr, ast.Constant) and isinstance(attr.value, str):
+                    return f"{base}.{attr.value}"
+        return None
 
     def _infer_key_bits(self, expr: ast.AST | None) -> int | None:
         if expr is None:
@@ -134,9 +265,9 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
             if isinstance(expr.right, ast.Constant) and isinstance(expr.right.value, (bytes, bytearray)) and isinstance(expr.left, ast.Constant) and isinstance(expr.left.value, int):
                 return len(expr.right.value) * expr.left.value * 8
         if isinstance(expr, ast.Name):
-            return self.key_bit_lengths.get(expr.id)
+            return self._lookup_name_bits(expr.id)
         if isinstance(expr, ast.Attribute):
-            return self.key_bit_lengths.get(_attr_chain(expr)) or self.key_bit_lengths.get(expr.attr)
+            return self._lookup_attr_bits(_attr_chain(expr))
         if isinstance(expr, ast.Subscript):
             # Support slices like okm[:32], okm[32:64]
             sl = expr.slice
@@ -166,7 +297,7 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
         return None
 
     def visit_Compare(self, node: ast.Compare) -> None:
-        # Recognize explicit runtime length guards like `len(self.tx_key) != 32`
+        # Recognize explicit runtime length guards scoped to the current function/block.
         if (
             isinstance(node.left, ast.Call)
             and _attr_chain(node.left.func) == "len"
@@ -181,30 +312,39 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
             bits = node.comparators[0].value * 8
             arg = node.left.args[0]
             if isinstance(arg, ast.Name):
-                self.key_bit_lengths.setdefault(arg.id, bits)
+                self._cur_scope.guard_bits.setdefault(arg.id, bits)
             elif isinstance(arg, ast.Attribute):
-                self.key_bit_lengths.setdefault(_attr_chain(arg), bits)
-                self.key_bit_lengths.setdefault(arg.attr, bits)
+                chain = _attr_chain(arg)
+                if chain:
+                    self._cur_scope.guard_bits.setdefault(chain, bits)
         self.generic_visit(node)
 
     def visit_Assign(self, node: ast.Assign) -> None:
+        # Visit RHS first so dynamic calls/aliases inside RHS are inspected before binding.
+        self.visit(node.value)
         bits = self._infer_key_bits(node.value)
-        if bits is not None:
-            for tgt in node.targets:
-                if isinstance(tgt, ast.Name):
-                    self.key_bit_lengths[tgt.id] = bits
-                elif isinstance(tgt, ast.Attribute):
-                    self.key_bit_lengths[_attr_chain(tgt)] = bits
-                    self.key_bit_lengths[tgt.attr] = bits
-        self.generic_visit(node)
+        alias_target = self._infer_alias_target(node.value)
+        for tgt in node.targets:
+            self._store_target_bits(tgt, bits)
+            if isinstance(tgt, ast.Name):
+                if alias_target is not None:
+                    self._cur_scope.aliases[tgt.id] = alias_target
+                else:
+                    self._cur_scope.aliases.pop(tgt.id, None)
+            self.visit(tgt)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         if node.value is not None:
+            self.visit(node.value)
             bits = self._infer_key_bits(node.value)
-            if bits is not None and isinstance(node.target, ast.Name):
-                self.key_bit_lengths[node.target.id] = bits
-        self.generic_visit(node)
-        self.aliases: dict[str, str] = {}
+            alias_target = self._infer_alias_target(node.value)
+            self._store_target_bits(node.target, bits)
+            if isinstance(node.target, ast.Name):
+                if alias_target is not None:
+                    self._cur_scope.aliases[node.target.id] = alias_target
+                else:
+                    self._cur_scope.aliases.pop(node.target.id, None)
+        self.visit(node.target)
 
     def _snippet(self, lineno: int) -> str:
         if 1 <= lineno <= len(self.source_lines):
@@ -222,6 +362,10 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
         remediation: str,
         rule_id: str,
     ) -> None:
+        dedupe_key = (lineno, rule_id)
+        if dedupe_key in self._flagged_lines_rules:
+            return
+        self._flagged_lines_rules.add(dedupe_key)
         self.findings.append(
             CryptoFinding(
                 file_path=self.rel_path,
@@ -243,21 +387,49 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
         mod = node.module or ""
         for alias in node.names:
             name = alias.asname or alias.name
-            self.aliases[name] = f"{mod}.{alias.name}" if mod else alias.name
+            target = f"{mod}.{alias.name}" if mod else alias.name
+            self._cur_scope.aliases[name] = target
+            if target.endswith(("modes.ECB", ".ECB")) or alias.name == "MODE_ECB":
+                self._add(
+                    node.lineno,
+                    "AES-ECB",
+                    "cipher-mode",
+                    "CRITICAL",
+                    False,
+                    0,
+                    "ECB mode leaks plaintext structure; migrate to AES-256-GCM.",
+                    "QG-SYM-ECB",
+                )
         self.generic_visit(node)
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
             name = alias.asname or alias.name
-            self.aliases[name] = alias.name
+            self._cur_scope.aliases[name] = alias.name
         self.generic_visit(node)
 
+    def _lookup_alias(self, name: str) -> str | None:
+        for scope in reversed(self._scopes):
+            if scope.kind == "class":
+                continue
+            if name in scope.aliases:
+                return scope.aliases[name]
+        return None
+
     def _resolve(self, chain: str) -> str:
-        head, *rest = chain.split(".")
-        if head in self.aliases:
-            mapped = self.aliases[head]
-            return ".".join([mapped] + rest) if rest else mapped
-        return chain
+        if not chain:
+            return ""
+        cur = chain
+        for _ in range(6):
+            head, *rest = cur.split(".")
+            mapped = self._lookup_alias(head)
+            if mapped is None or mapped == head or mapped.split(".")[0] == head and mapped == cur:
+                break
+            nxt = ".".join([mapped] + rest) if rest else mapped
+            if nxt == cur:
+                break
+            cur = nxt
+        return cur
 
     def visit_Call(self, node: ast.Call) -> None:
         raw_chain = _attr_chain(node.func)
@@ -513,10 +685,77 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
                     "AESGCM key length could not be statically verified as 256 bits (32 bytes).",
                     "QG-SYM-UNVERIFIED",
                 )
-        elif any(c in resolved for c in ("TripleDES", "Blowfish", "ARC4", "CAST5")):
+        # Dynamic import_module / getattr targeting weak primitives
+        elif (
+            resolved == "importlib.import_module"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and _match_weak_literal(node.args[0].value) is not None
+        ):
+            weak_alg, weak_prim, weak_rule = _match_weak_literal(node.args[0].value)  # type: ignore[misc]
             self._add(
                 lineno,
-                resolved.split(".")[-1],
+                weak_alg,
+                weak_prim,
+                "CRITICAL",
+                False,
+                0,
+                f"Dynamic import of weak primitive {weak_alg} disallowed under CNSA 2.0.",
+                weak_rule,
+            )
+        elif (
+            raw_chain == "getattr"
+            and len(node.args) >= 2
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and _match_weak_literal(node.args[1].value) is not None
+        ):
+            weak_alg, weak_prim, weak_rule = _match_weak_literal(node.args[1].value)  # type: ignore[misc]
+            self._add(
+                lineno,
+                weak_alg,
+                weak_prim,
+                "CRITICAL",
+                False,
+                0,
+                f"Dynamic getattr lookup of weak primitive {weak_alg} disallowed under CNSA 2.0.",
+                weak_rule,
+            )
+        elif (
+            resolved.endswith(("modes.ECB", "AES.MODE_ECB"))
+            or raw_chain.endswith(("MODE_ECB", ".ECB"))
+            or raw_chain == "ECB"
+        ):
+            self._add(
+                lineno,
+                "AES-ECB",
+                "cipher-mode",
+                "CRITICAL",
+                False,
+                0,
+                "ECB mode leaks plaintext structure; migrate to AES-256-GCM.",
+                "QG-SYM-ECB",
+            )
+        elif resolved.endswith(("fernet.Fernet", "fernet.MultiFernet")) or raw_chain in {"Fernet", "MultiFernet"}:
+            self._add(
+                lineno,
+                "Fernet (AES-128-CBC)",
+                "ae",
+                "HIGH",
+                False,
+                0,
+                "Fernet uses AES-128-CBC + HMAC-SHA256, below the CNSA 2.0 256-bit AEAD floor; migrate to AES-256-GCM.",
+                "QG-SYM-FERNET",
+            )
+        elif (
+            any(c in resolved for c in ("TripleDES", "Blowfish", "ARC4", "CAST5"))
+            or resolved.endswith(("DES.new", "DES3.new", "ARC4.new", "Blowfish.new"))
+            or raw_chain in {"DES", "DES3", "ARC4", "Blowfish"}
+        ):
+            self._add(
+                lineno,
+                resolved.split(".")[-1] if resolved else raw_chain,
                 "block-cipher",
                 "CRITICAL",
                 False,
@@ -528,18 +767,42 @@ class _PythonCryptoVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
-        chain = _attr_chain(node)
-        if any(bad in chain for bad in ("PROTOCOL_TLSv1", "PROTOCOL_TLSv1_1", "PROTOCOL_TLSv1_2", "TLSVersion.TLSv1_2")):
-            if "TLSv1_3" not in chain:
+        raw_chain = _attr_chain(node)
+        chain = self._resolve(raw_chain)
+        if any(bad in raw_chain for bad in ("PROTOCOL_TLSv1", "PROTOCOL_TLSv1_1", "PROTOCOL_TLSv1_2", "TLSVersion.TLSv1_2")):
+            if "TLSv1_3" not in raw_chain:
                 self._add(
                     node.lineno,
-                    chain,
+                    raw_chain,
                     "protocol",
                     "HIGH",
                     False,
                     0,
                     "NSA PP-26-4956 Action 2 mandates TLS 1.3 or higher; deprecate TLS <= 1.2.",
                     "QG-TLS-12",
+                )
+        elif node.attr == "MODE_ECB" or chain.endswith(("modes.ECB", "Cipher.DES", "Cipher.DES3", "Cipher.ARC4", "Cipher.Blowfish")):
+            if node.attr == "MODE_ECB" or chain.endswith("modes.ECB"):
+                self._add(
+                    node.lineno,
+                    "AES-ECB",
+                    "cipher-mode",
+                    "CRITICAL",
+                    False,
+                    0,
+                    "ECB mode leaks plaintext structure; migrate to AES-256-GCM.",
+                    "QG-SYM-ECB",
+                )
+            else:
+                self._add(
+                    node.lineno,
+                    chain.split(".")[-1],
+                    "block-cipher",
+                    "CRITICAL",
+                    False,
+                    0,
+                    "Legacy weak/64-bit cipher banned; migrate to AES-256-GCM.",
+                    "QG-SYM-WEAK",
                 )
         self.generic_visit(node)
 

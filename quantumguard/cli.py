@@ -430,7 +430,14 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     dashboard_app.state.dashboard_token = token
     console.print(f"[bold cyan]Starting QuantumGuard FastAPI Console[/] at http://{args.host}:{args.port}")
     console.print(f"[bold]Dashboard auth token (X-QuantumGuard-Token):[/] [green]{token}[/]")
-    uvicorn.run(dashboard_app, host=args.host, port=args.port, log_level="info")
+    uvicorn.run(
+        dashboard_app,
+        host=args.host,
+        port=args.port,
+        log_level="info",
+        timeout_keep_alive=5,
+        limit_concurrency=64,
+    )
     return 0
 
 
@@ -444,7 +451,14 @@ def _cmd_kme_mock(args: argparse.Namespace) -> int:
         f"[bold cyan]Starting QuantumGuard ETSI GS QKD 014 Mock KME[/] at http://{args.host}:{args.port}"
     )
     console.print(f"[bold]KME Bearer token:[/] [green]{token}[/]")
-    uvicorn.run(app_inst, host=args.host, port=args.port, log_level="info")
+    uvicorn.run(
+        app_inst,
+        host=args.host,
+        port=args.port,
+        log_level="info",
+        timeout_keep_alive=5,
+        limit_concurrency=64,
+    )
     return 0
 
 
