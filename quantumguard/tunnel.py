@@ -26,6 +26,7 @@ import secrets
 import socket
 import struct
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -209,6 +210,67 @@ async def _read_frame(
     return frame_type, body
 
 
+def _find_fd_exhaustion_errno(exc: BaseException | None) -> int | None:
+    """Walk exception chain to detect EMFILE/ENFILE without risking reference cycles."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, OSError) and cur.errno in (errno.EMFILE, errno.ENFILE):
+            return cur.errno
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return None
+
+
+def install_emfile_exception_handler(
+    loop: asyncio.AbstractEventLoop,
+    log_fn: Callable[[str], None],
+) -> Any:
+    """Install a loop exception handler suppressing unthrottled EMFILE/ENFILE tracebacks."""
+    prev_handler = loop.get_exception_handler()
+
+    def _emfile_handler(active_loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
+        fd_errno = _find_fd_exhaustion_errno(context.get("exception"))
+        if fd_errno is not None:
+            log_fn(f"FD exhaustion (errno={fd_errno}): suppressing unthrottled accept traceback")
+            return
+        if prev_handler is not None:
+            prev_handler(active_loop, context)
+        else:
+            active_loop.default_exception_handler(context)
+
+    loop.set_exception_handler(_emfile_handler)
+    return prev_handler
+
+
+def make_throttled_logger(
+    logger: logging.Logger = _logger,
+    interval_sec: float = 5.0,
+) -> Callable[[str], None]:
+    """Create a monotonic-clock throttled warning logger."""
+    last_ts: list[float] = [0.0]
+
+    def _log(msg: str) -> None:
+        now = time.monotonic()
+        if (now - last_ts[0]) >= interval_sec:
+            last_ts[0] = now
+            logger.warning(msg)
+
+    return _log
+
+
+def _raise_nofile_soft_limit() -> None:
+    """Best-effort raise of POSIX RLIMIT_NOFILE soft limit toward the hard limit."""
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if hard > 0 and soft < hard:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    except (ImportError, OSError, ValueError):
+        pass
+
+
 class TunnelServer:
     """Asyncio CNSA 2.0 + ETSI 014 encrypted tunnel server & firewall."""
 
@@ -224,7 +286,7 @@ class TunnelServer:
         max_connections: int = 128,
         max_preauth: int = 32,
         max_preauth_per_ip: int = 8,
-        preauth_timeout_sec: float = 3.0,
+        preauth_timeout_sec: float = 1.0,
     ) -> None:
         self.host = host
         self.port = port
@@ -237,7 +299,7 @@ class TunnelServer:
         self.max_connections = max(1, max_connections)
         self.max_preauth = max(1, max_preauth)
         self.max_preauth_per_ip = max(1, max_preauth_per_ip)
-        self.preauth_timeout_sec = max(0.5, preauth_timeout_sec)
+        self.preauth_timeout_sec = max(0.1, preauth_timeout_sec)
         self._server: asyncio.AbstractServer | None = None
         self.active_port: int = port
         self.completed_handshakes: int = 0
@@ -247,6 +309,9 @@ class TunnelServer:
         self._active_preauth: int = 0
         self._preauth_by_ip: dict[str, int] = {}
         self._last_emfile_log: float = 0.0
+        self._prev_exception_handler: Any = None
+        self._handler_loop: asyncio.AbstractEventLoop | None = None
+        self._exception_handler_installed: bool = False
 
     def _log_rate_limited(self, msg: str) -> None:
         now = time.monotonic()
@@ -255,6 +320,12 @@ class TunnelServer:
             _logger.warning(msg)
 
     async def start(self) -> int:
+        _raise_nofile_soft_limit()
+        loop = asyncio.get_running_loop()
+        if not self._exception_handler_installed:
+            self._prev_exception_handler = install_emfile_exception_handler(loop, self._log_rate_limited)
+            self._handler_loop = loop
+            self._exception_handler_installed = True
         self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
         sock = self._server.sockets[0]
         self.active_port = int(sock.getsockname()[1])
@@ -271,6 +342,12 @@ class TunnelServer:
                 if hasattr(self._server, "abort_clients"):
                     self._server.abort_clients()
             self._server = None
+        if self._exception_handler_installed and self._handler_loop is not None:
+            if not self._handler_loop.is_closed():
+                self._handler_loop.set_exception_handler(self._prev_exception_handler)
+            self._prev_exception_handler = None
+            self._handler_loop = None
+            self._exception_handler_installed = False
 
     async def serve_forever(self) -> None:
         if self._server is None:
@@ -297,6 +374,17 @@ class TunnelServer:
             or ip_count >= self.max_preauth_per_ip
         ):
             self.rejected_over_cap += 1
+            self._log_rate_limited(
+                f"TunnelServer pre-auth/connection cap reached (peer={peer_ip}, "
+                f"active={self._active_connections}/{self.max_connections}, "
+                f"preauth={self._active_preauth}/{self.max_preauth}, "
+                f"ip_preauth={ip_count}/{self.max_preauth_per_ip}); sending ERR_SERVER_BUSY"
+            )
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    self._abort(writer, "ERR_SERVER_BUSY", "Server busy; pre-auth cap reached"),
+                    timeout=0.2,
+                )
             await close_writer_bounded(writer, timeout=0.5)
             return
 

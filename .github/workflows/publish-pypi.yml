@@ -48,6 +48,8 @@ jobs:
 
       - name: Build distribution wheel and sdist
         run: |
+          export SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"
+          export PYTHONHASHSEED=0
           python -m build --no-isolation
           python -m twine check dist/*
 
@@ -94,6 +96,14 @@ jobs:
             sleep 15
           done
           gh release view "$TAG_NAME" --repo "$REPO" --json assets --jq '.assets[].name' | grep -Fx "SHA256SUMS.txt"
+          mkdir -p release-sums
+          gh release download "$TAG_NAME" --repo "$REPO" --pattern "SHA256SUMS.txt" --dir release-sums --clobber
+
+      - name: Upload signed release SHA256SUMS.txt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-release-sums
+          path: release-sums/SHA256SUMS.txt
 
   publish-pypi:
     name: Publish quantumguard-cnsa2 via PyPI Trusted Publishing (OIDC)
@@ -120,6 +130,46 @@ jobs:
         with:
           name: quantumguard-cnsa2-dists
           path: dist/
+
+      - name: Download signed release SHA256SUMS.txt
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-release-sums
+          path: release-sums/
+
+      - name: Verify wheel SHA-256 matches signed release SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          test -f release-sums/SHA256SUMS.txt
+          python3 - <<'EOF'
+          import hashlib
+          from pathlib import Path
+
+          expected = {}
+          for raw in Path("release-sums/SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
+              line = raw.strip()
+              if not line:
+                  continue
+              parts = line.split()
+              if len(parts) < 2:
+                  raise SystemExit(f"Malformed SHA256SUMS.txt line: {line}")
+              digest = parts[0].lower()
+              filename = Path(parts[-1].lstrip("*")).name
+              expected[filename] = digest
+
+          wheels = sorted(Path("dist").glob("*.whl"))
+          if not wheels:
+              raise SystemExit("No built wheel found in dist/")
+          for whl in wheels:
+              if whl.name not in expected:
+                  raise SystemExit(f"Wheel {whl.name} missing from signed release SHA256SUMS.txt")
+              actual = hashlib.sha256(whl.read_bytes()).hexdigest().lower()
+              if actual != expected[whl.name]:
+                  raise SystemExit(
+                      f"SHA-256 mismatch for {whl.name}: built={actual} release={expected[whl.name]}"
+                  )
+              print(f"Verified {whl.name}: {actual}")
+          EOF
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
