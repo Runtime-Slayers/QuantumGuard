@@ -19,7 +19,7 @@ pytest-timeout>=2.3.0
 bandit>=1.7.0
 ruff>=0.15.0
 pip-audit>=2.10.0
-hypothesis==6.170.28
+hypothesis==6.179.0
 schemathesis>=4.30.0
 numpy>=2.0.0
 scipy>=1.14.0
