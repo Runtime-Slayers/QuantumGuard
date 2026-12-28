@@ -42,10 +42,46 @@ app = FastAPI(
 _DASHBOARD_TOKEN: str = os.environ.get("QUANTUMGUARD_DASHBOARD_TOKEN") or secrets.token_urlsafe(32)
 app.state.dashboard_token = _DASHBOARD_TOKEN
 _ATTACK_TEST_SEMAPHORE = asyncio.Semaphore(1)
+_DASHBOARD_OP_SEMAPHORE = asyncio.Semaphore(4)
 _ATTACK_RATE_LOCK = threading.Lock()
 _ATTACK_RATE_BUCKETS: dict[str, deque[float]] = {}
+_ENDPOINT_RATE_BUCKETS: dict[str, dict[str, deque[float]]] = {
+    "attack-test": _ATTACK_RATE_BUCKETS,
+}
 _ATTACK_RATE_LIMIT_PER_MIN = 6
+_HANDSHAKE_RATE_LIMIT_PER_MIN = 30
+_AUDIT_RATE_LIMIT_PER_MIN = 30
 _ATTACK_MAX_N = 300
+
+
+def _require_dashboard_auth_and_rate_limit(
+    request: Request,
+    *,
+    bucket_name: str,
+    limit_per_min: int,
+) -> None:
+    """Enforce constant-time dashboard token auth and per-IP sliding-window rate limiting."""
+    expected = app.state.dashboard_token
+    provided = request.headers.get("x-quantumguard-token", "").strip()
+    if not provided:
+        auth_hdr = request.headers.get("authorization", "")
+        if auth_hdr.startswith("Bearer "):
+            provided = auth_hdr[len("Bearer ") :].strip()
+    if not expected or not provided or not hmac.compare_digest(
+        provided.encode("utf-8"), expected.encode("utf-8")
+    ):
+        raise HTTPException(status_code=401, detail="Missing or invalid dashboard auth token")
+
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    with _ATTACK_RATE_LOCK:
+        per_endpoint = _ENDPOINT_RATE_BUCKETS.setdefault(bucket_name, {})
+        bucket = per_endpoint.setdefault(client_ip, deque())
+        while bucket and (now - bucket[0]) > 60.0:
+            bucket.popleft()
+        if len(bucket) >= limit_per_min:
+            raise HTTPException(status_code=429, detail=f"Rate limit exceeded for /api/{bucket_name}")
+        bucket.append(now)
 
 MAX_HTTP_BODY_BYTES: int = 256 * 1024  # 256 KiB ceiling prior to JSON decoding
 
@@ -370,56 +406,47 @@ async def api_fips_selftest() -> dict[str, Any]:
 
 
 @app.post("/api/handshake")
-async def api_handshake(req: HandshakeRequest) -> dict[str, Any]:
-    provider = SimulatedLEOBB84Provider(
-        kms_pool_secret=secrets.token_bytes(32),
-        altitude_km=req.altitude_km,
-        elevation_deg=req.elevation_deg,
+async def api_handshake(req: HandshakeRequest, request: Request) -> dict[str, Any]:
+    _require_dashboard_auth_and_rate_limit(
+        request,
+        bucket_name="handshake",
+        limit_per_min=_HANDSHAKE_RATE_LIMIT_PER_MIN,
     )
-    server = TunnelServer(host="127.0.0.1", port=0, key_provider=provider)
-    port = await server.start()
-    try:
-        client = TunnelClient(key_provider=provider)
-        reader, writer, channel, telemetry = await client.connect("127.0.0.1", port)
+    async with _DASHBOARD_OP_SEMAPHORE:
+        provider = SimulatedLEOBB84Provider(
+            kms_pool_secret=secrets.token_bytes(32),
+            altitude_km=req.altitude_km,
+            elevation_deg=req.elevation_deg,
+        )
+        server = TunnelServer(host="127.0.0.1", port=0, key_provider=provider)
+        port = await server.start()
         try:
-            raw = req.payload.encode("utf-8")
-            await client.send_encrypted(writer, channel, raw)
-            echoed = await client.recv_encrypted(reader, channel)
-            epoch_after = await client.ratchet(reader, writer, channel)
+            client = TunnelClient(key_provider=provider)
+            reader, writer, channel, telemetry = await client.connect("127.0.0.1", port)
+            try:
+                raw = req.payload.encode("utf-8")
+                await client.send_encrypted(writer, channel, raw)
+                echoed = await client.recv_encrypted(reader, channel)
+                epoch_after = await client.ratchet(reader, writer, channel)
+            finally:
+                await close_writer_bounded(writer)
+            return {
+                "echo_verified": echoed == raw,
+                "ratchet_epoch_verified": epoch_after == 1,
+                "telemetry": telemetry.__dict__,
+            }
         finally:
-            await close_writer_bounded(writer)
-        return {
-            "echo_verified": echoed == raw,
-            "ratchet_epoch_verified": epoch_after == 1,
-            "telemetry": telemetry.__dict__,
-        }
-    finally:
-        await server.stop()
+            await server.stop()
 
 
 @app.post("/api/attack-test")
 async def api_attack_test(req: AttackRequest, request: Request) -> dict[str, Any]:
     # Fix F4: Require dashboard token, per-IP rate limit, and single-concurrency cap.
-    expected = app.state.dashboard_token
-    provided = request.headers.get("x-quantumguard-token", "").strip()
-    if not provided:
-        auth_hdr = request.headers.get("authorization", "")
-        if auth_hdr.startswith("Bearer "):
-            provided = auth_hdr[len("Bearer ") :].strip()
-    if not expected or not provided or not hmac.compare_digest(
-        provided.encode("utf-8"), expected.encode("utf-8")
-    ):
-        raise HTTPException(status_code=401, detail="Missing or invalid dashboard auth token")
-
-    client_ip = request.client.host if request.client else "unknown"
-    now = time.monotonic()
-    with _ATTACK_RATE_LOCK:
-        bucket = _ATTACK_RATE_BUCKETS.setdefault(client_ip, deque())
-        while bucket and (now - bucket[0]) > 60.0:
-            bucket.popleft()
-        if len(bucket) >= _ATTACK_RATE_LIMIT_PER_MIN:
-            raise HTTPException(status_code=429, detail="Rate limit exceeded for /api/attack-test")
-        bucket.append(now)
+    _require_dashboard_auth_and_rate_limit(
+        request,
+        bucket_name="attack-test",
+        limit_per_min=_ATTACK_RATE_LIMIT_PER_MIN,
+    )
 
     async with _ATTACK_TEST_SEMAPHORE:
         provider = SimulatedLEOBB84Provider(kms_pool_secret=secrets.token_bytes(32))
@@ -440,13 +467,19 @@ async def api_attack_test(req: AttackRequest, request: Request) -> dict[str, Any
 
 
 @app.post("/api/audit-snippet")
-async def api_audit_snippet(req: SnippetAuditRequest) -> dict[str, Any]:
+async def api_audit_snippet(req: SnippetAuditRequest, request: Request) -> dict[str, Any]:
+    _require_dashboard_auth_and_rate_limit(
+        request,
+        bucket_name="audit-snippet",
+        limit_per_min=_AUDIT_RATE_LIMIT_PER_MIN,
+    )
     try:
         safe_name = validate_snippet_filename(req.filename)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    with tempfile.TemporaryDirectory() as tmpdir:
-        fpath = Path(tmpdir) / safe_name
-        fpath.write_text(req.code, encoding="utf-8")
-        report = audit_path(tmpdir)
-        return generate_cyclonedx_cbom(report)
+    async with _DASHBOARD_OP_SEMAPHORE:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fpath = Path(tmpdir) / safe_name
+            fpath.write_text(req.code, encoding="utf-8")
+            report = audit_path(tmpdir)
+            return generate_cyclonedx_cbom(report)

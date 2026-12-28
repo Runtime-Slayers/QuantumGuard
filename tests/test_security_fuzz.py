@@ -301,5 +301,9 @@ def test_dashboard_http_security_boundaries() -> None:
         "",
     ]
     for bad in bad_names:
-        resp = client.post("/api/audit-snippet", json={"filename": bad, "code": "x = 1"})
+        resp = client.post(
+            "/api/audit-snippet",
+            json={"filename": bad, "code": "x = 1"},
+            headers={"X-QuantumGuard-Token": app.state.dashboard_token},
+        )
         assert resp.status_code in {400, 422}, f"Accepted dangerous filename {bad!r}"

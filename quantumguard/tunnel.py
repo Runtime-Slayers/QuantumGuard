@@ -704,7 +704,11 @@ class TunnelClient:
             if ftype == FT_APP_DATA:
                 return _decrypt_app_data_body(body, channel)
             if ftype == FT_RATCHET_ACK:
-                payload = _decrypt_control_body(FT_RATCHET_ACK, body, channel)
+                try:
+                    payload = _decrypt_control_body(FT_RATCHET_ACK, body, channel)
+                except (CryptoEngineError, InvalidTag):
+                    _logger.warning("Ignored unauthenticated FT_RATCHET_ACK frame")
+                    continue
                 if len(payload) != 4:
                     raise CryptoEngineError("Invalid authenticated RATCHET_ACK payload")
                 srv_epoch = struct.unpack(">I", payload)[0]
@@ -712,6 +716,16 @@ class TunnelClient:
                 if srv_epoch != cli_epoch:
                     raise CryptoEngineError(f"Auto-ratchet epoch mismatch: srv={srv_epoch} cli={cli_epoch}")
                 continue
+            if ftype == FT_ALERT_ABORT:
+                try:
+                    detail = _decrypt_control_body(FT_ALERT_ABORT, body, channel)
+                except (CryptoEngineError, InvalidTag):
+                    _logger.warning("Ignored unauthenticated post-handshake FT_ALERT_ABORT frame")
+                    continue
+                raise DowngradeBlockedError(
+                    "ERR_REMOTE_ABORT",
+                    detail.decode("utf-8", errors="ignore"),
+                )
             raise CryptoEngineError(f"Expected APP_DATA, got type={ftype}")
 
     @staticmethod

@@ -402,16 +402,31 @@ def test_poc_f3_kme_http_error_mapped_cleanly() -> None:
 
 
 def test_poc_f4_dashboard_attack_test_auth_cap_and_ratelimit() -> None:
-    """PoC F4: /api/attack-test enforces auth token, n_attacks cap, and burst rate limiting."""
-    from quantumguard.dashboard import _ATTACK_RATE_BUCKETS
+    """PoC F4: Dashboard POST endpoints enforce auth token, n_attacks cap, and rate limiting."""
+    from quantumguard.dashboard import _ENDPOINT_RATE_BUCKETS
 
     client = TestClient(dashboard_app)
     token = dashboard_app.state.dashboard_token
-    _ATTACK_RATE_BUCKETS.clear()
+    for bucket_map in _ENDPOINT_RATE_BUCKETS.values():
+        bucket_map.clear()
     try:
-        # No token -> 401
+        # Unauthenticated requests to all 3 sensitive POST endpoints -> 401
         assert client.post("/api/attack-test", json={"n_attacks": 12, "seed": 1}).status_code == 401
-        # Bad token -> 401
+        assert (
+            client.post(
+                "/api/handshake",
+                json={"payload": "unauth", "altitude_km": 500.0, "elevation_deg": 35.0},
+            ).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/api/audit-snippet",
+                json={"filename": "sample.py", "code": "x = 1"},
+            ).status_code
+            == 401
+        )
+        # Bad token -> 401 (both X-QuantumGuard-Token and Bearer)
         assert (
             client.post(
                 "/api/attack-test",
@@ -419,6 +434,32 @@ def test_poc_f4_dashboard_attack_test_auth_cap_and_ratelimit() -> None:
                 headers={"X-QuantumGuard-Token": "wrong-token"},
             ).status_code
             == 401
+        )
+        assert (
+            client.post(
+                "/api/audit-snippet",
+                json={"filename": "sample.py", "code": "x = 1"},
+                headers={"Authorization": "Bearer wrong-token"},
+            ).status_code
+            == 401
+        )
+        # Valid Bearer token succeeds on /api/audit-snippet and /api/handshake
+        bearer_hdr = {"Authorization": f"Bearer {token}"}
+        assert (
+            client.post(
+                "/api/audit-snippet",
+                json={"filename": "clean.py", "code": "x = 1"},
+                headers=bearer_hdr,
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/api/handshake",
+                json={"payload": "auth-ok", "altitude_km": 500.0, "elevation_deg": 35.0},
+                headers=bearer_hdr,
+            ).status_code
+            == 200
         )
         # Valid token, n_attacks > 300 -> 422
         assert (
@@ -440,7 +481,8 @@ def test_poc_f4_dashboard_attack_test_auth_cap_and_ratelimit() -> None:
         ]
         assert 429 in statuses
     finally:
-        _ATTACK_RATE_BUCKETS.clear()
+        for bucket_map in _ENDPOINT_RATE_BUCKETS.values():
+            bucket_map.clear()
 
 
 def test_poc_g1_cbom_scanner_catches_weak_aes_and_ast_evasions(tmp_path: Path) -> None:
@@ -581,3 +623,61 @@ def test_v023_extra_branch_coverage_cli_cbom_kme_and_tunnel(tmp_path: Path) -> N
             await up_srv.wait_closed()
 
     asyncio.run(_proxy_ctrl())
+
+
+def test_client_recv_ignores_unauthenticated_ratchet_ack_and_abort() -> None:
+    """Client recv_encrypted must ignore spoofed FT_RATCHET_ACK / FT_ALERT_ABORT and honor genuine abort."""
+    import struct
+    from quantumguard.crypto_core import AES256GCMChannel
+    from quantumguard.tunnel import _FRAME_HDR_STRUCT, _DATA_SEQ_STRUCT, FRAME_MAGIC
+
+    async def _scenario() -> None:
+        key_c2s = secrets.token_bytes(32)
+        key_s2c = secrets.token_bytes(32)
+        mac_key = secrets.token_bytes(32)
+        srv_ch = AES256GCMChannel(
+            role="server",
+            suite_id=CNSA2_SUITE_HYBRID_QKD,
+            qkd_key_id="kid-client-ctrl",
+            tx_key=key_s2c,
+            rx_key=key_c2s,
+            mac_key=mac_key,
+        )
+        cli_ch = AES256GCMChannel(
+            role="client",
+            suite_id=CNSA2_SUITE_HYBRID_QKD,
+            qkd_key_id="kid-client-ctrl",
+            tx_key=key_c2s,
+            rx_key=key_s2c,
+            mac_key=mac_key,
+        )
+
+        # Build a forged FT_RATCHET_ACK with matching (epoch, seq) and flipped GCM tag byte
+        fake_ack_body = _DATA_SEQ_STRUCT.pack(0, 0) + b"\x12\x00\x00\x00\x01" + (b"\xAA" * 16)
+        fake_abort_body = _DATA_SEQ_STRUCT.pack(0, 0) + b"\xFFspoofed" + (b"\xBB" * 16)
+
+        stream = asyncio.StreamReader()
+        # 1. Raw empty/short unauthenticated frames
+        stream.feed_data(_FRAME_HDR_STRUCT.pack(FRAME_MAGIC, FT_RATCHET_ACK, 4) + struct.pack(">I", 99))
+        stream.feed_data(_FRAME_HDR_STRUCT.pack(FRAME_MAGIC, FT_ALERT_ABORT, 5) + b"abort")
+        # 2. Full-length frames with matching (epoch, seq) but invalid GCM tags
+        stream.feed_data(_FRAME_HDR_STRUCT.pack(FRAME_MAGIC, FT_RATCHET_ACK, len(fake_ack_body)) + fake_ack_body)
+        stream.feed_data(_FRAME_HDR_STRUCT.pack(FRAME_MAGIC, FT_ALERT_ABORT, len(fake_abort_body)) + fake_abort_body)
+
+        # 3. Genuine server APP_DATA frame (must decrypt cleanly with epoch=0, rx_seq=0 untouched!)
+        ep, seq, ct = srv_ch.encrypt_record(b"legit-server-frame")
+        app_body = _DATA_SEQ_STRUCT.pack(ep, seq) + ct
+        stream.feed_data(_FRAME_HDR_STRUCT.pack(FRAME_MAGIC, 0x10, len(app_body)) + app_body)
+
+        msg = await TunnelClient.recv_encrypted(stream, cli_ch, timeout=2.0)
+        assert msg == b"legit-server-frame"
+        assert cli_ch.epoch == 0
+
+        # 4. Genuine authenticated FT_ALERT_ABORT from peer MUST raise DowngradeBlockedError
+        ep2, seq2, ct2 = srv_ch.encrypt_record(bytes([FT_ALERT_ABORT]) + b"policy-close")
+        abort_body = _DATA_SEQ_STRUCT.pack(ep2, seq2) + ct2
+        stream.feed_data(_FRAME_HDR_STRUCT.pack(FRAME_MAGIC, FT_ALERT_ABORT, len(abort_body)) + abort_body)
+        with pytest.raises(DowngradeBlockedError, match="ERR_REMOTE_ABORT"):
+            await TunnelClient.recv_encrypted(stream, cli_ch, timeout=2.0)
+
+    asyncio.run(_scenario())
