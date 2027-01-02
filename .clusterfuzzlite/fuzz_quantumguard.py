@@ -27,9 +27,10 @@ _FIREWALL = HandshakeFirewall()
 
 def TestOneInput(data: bytes) -> None:
     """Exercise untrusted wire parsing, pre-crypto hello gating, firewall & CBOM AST/regex paths."""
-    fdp = atheris.FuzzedDataProvider(data)
-    mode = fdp.ConsumeIntInRange(0, 4)
-    raw = fdp.ConsumeRemainingBytes()
+    if not data:
+        return
+    mode = data[0] % 5
+    raw = data[1:]
 
     try:
         if mode == 0:

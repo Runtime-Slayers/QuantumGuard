@@ -185,6 +185,7 @@ def _default_tls_inspector(
 ) -> tuple[str, str, str, int, list[bytes]]:
     """Open a read-only verified TLS connection and return protocol, cipher, and DER certs."""
     ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     with socket.create_connection((host, port), timeout=timeout) as sock:
         sock.settimeout(timeout)
         with ctx.wrap_socket(sock, server_hostname=host) as ssock:
