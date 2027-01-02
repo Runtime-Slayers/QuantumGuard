@@ -239,7 +239,7 @@ def create_kme_app(
     """Create a hardened FastAPI ETSI GS QKD 014 mock KME instance."""
     kme_app = FastAPI(
         title="QuantumGuard ETSI GS QKD 014 Mock KME",
-        version="0.2.3",
+        version="0.2.4",
         description="ETSI GS QKD 014 v1.1.1 REST Key Management Entity Mock Server",
         lifespan=_kme_lifespan,
     )

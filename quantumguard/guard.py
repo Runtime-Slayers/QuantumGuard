@@ -47,6 +47,36 @@ from quantumguard.crypto_core import (
 BIN_PROTO_TAG: bytes = b"QG2B"
 _BIN_CLIENT_FINISH_LEN: int = 64  # 48B HMAC-SHA384 + 16B Wegman-Carter MAC
 _BIN_COMMIT_ACK_LEN: int = 40  # 24B ASCII session_fingerprint + 16B Wegman-Carter MAC
+BIN_CLIENT_HELLO_FIXED_BYTES: int = (
+    4 + 1 + 2 + 2 + RFC10024_SECP384_MLKEM1024_SHARE_BYTES + 16 + 32 + 8 + 2 + MLDSA87_PK_BYTES + 2 + MLDSA87_SIG_BYTES
+)
+BIN_CLIENT_HELLO_MIN_BYTES: int = BIN_CLIENT_HELLO_FIXED_BYTES + 1
+BIN_CLIENT_HELLO_MAX_BYTES: int = BIN_CLIENT_HELLO_FIXED_BYTES + 255
+
+
+def precheck_client_hello_header(raw: bytes) -> tuple[bool, str]:
+    """Cheap O(1) pre-crypto gate rejecting junk ClientHello frames before parsing or PQC ops."""
+    total_len = len(raw)
+    if total_len < BIN_CLIENT_HELLO_MIN_BYTES or total_len > BIN_CLIENT_HELLO_MAX_BYTES:
+        return False, "ERR_JUNK_HELLO"
+    if raw[:4] != BIN_PROTO_TAG:
+        return False, "ERR_JUNK_HELLO"
+    suite_len = raw[4]
+    if suite_len == 0 or total_len != BIN_CLIENT_HELLO_FIXED_BYTES + suite_len:
+        return False, "ERR_JUNK_HELLO"
+    grp_off = 5 + suite_len
+    kem_group_id, share_len = struct.unpack_from(">HH", raw, grp_off)
+    if kem_group_id != RFC10024_SECP384_MLKEM1024_GROUP_ID or share_len != RFC10024_SECP384_MLKEM1024_SHARE_BYTES:
+        return False, "ERR_JUNK_HELLO"
+    pk_len_off = grp_off + 4 + share_len + 16 + 32 + 8
+    (pk_len,) = struct.unpack_from(">H", raw, pk_len_off)
+    if pk_len != MLDSA87_PK_BYTES:
+        return False, "ERR_JUNK_HELLO"
+    sig_len_off = pk_len_off + 2 + pk_len
+    (sig_len,) = struct.unpack_from(">H", raw, sig_len_off)
+    if sig_len != MLDSA87_SIG_BYTES:
+        return False, "ERR_JUNK_HELLO"
+    return True, "OK"
 
 # Explicitly banned classical / non-CNSA suites & indicators per NSA PP-26-4956
 FORBIDDEN_DOWNGRADE_INDICATORS: frozenset[str] = frozenset(

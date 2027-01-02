@@ -20,6 +20,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPYCACHEPREFIX=/tmp/pycache \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONPATH=/app \
     TMPDIR=/tmp \
     PORT=8080
 
@@ -32,13 +33,13 @@ RUN groupadd --gid 10001 appuser \
 
 WORKDIR /app
 
-# Repo-root context: ship the whole project so `pip install .` resolves the full
-# quantumguard-cnsa2 distribution, then strip build leftovers.
+# Repo-root context: ship the whole project on PYTHONPATH=/app with hash-pinned
+# runtime dependencies from requirements/demo.lock.txt, then strip build leftovers.
 COPY . /app
 
-RUN python -m pip install --no-cache-dir --require-hashes -r requirements/demo.lock.txt \
-    && python -m pip install --no-cache-dir --no-deps --no-build-isolation . \
-    && find /app -type d \( -name '__pycache__' -o -name '.pytest_cache' -o -name '.mypy_cache' \) -prune -exec rm -rf {} + 2>/dev/null || true
+RUN python -m pip install --no-cache-dir --require-hashes -r requirements/demo.lock.txt
+
+RUN find /app -type d \( -name '__pycache__' -o -name '.pytest_cache' -o -name '.mypy_cache' \) -prune -exec rm -rf {} + 2>/dev/null || true
 
 USER appuser
 

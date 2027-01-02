@@ -820,9 +820,9 @@ def derive_hybrid_session_keys(
 
 @dataclass
 class AES256GCMChannel:
-    """Bidirectional CNSA 2.0 AES-256-GCM record channel with monotonic nonces and ratcheting."""
+    """Bidirectional AES-256-GCM record channel with strict anti-replay & graceful epoch re-keying."""
 
-    role: str  # "client" or "server"
+    role: str
     suite_id: str
     qkd_key_id: str
     tx_key: bytes
@@ -831,6 +831,8 @@ class AES256GCMChannel:
     epoch: int = 0
     tx_seq: int = 0
     rx_seq: int = 0
+    grace_window_sec: float = 5.0
+    max_grace_rx_frames: int = 64
     _tx_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _rx_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _tx_cipher: AESGCM = field(init=False, repr=False)
@@ -838,6 +840,13 @@ class AES256GCMChannel:
     _tx_aad_prefix: bytes = field(init=False, repr=False)
     _rx_aad_prefix: bytes = field(init=False, repr=False)
     _control_mac: WegmanCarterMAC | None = field(default=None, init=False, repr=False)
+    _prev_epoch: int | None = field(default=None, init=False, repr=False)
+    _prev_rx_cipher: AESGCM | None = field(default=None, init=False, repr=False)
+    _prev_rx_seq: int = field(default=0, init=False, repr=False)
+    _prev_rx_aad_prefix: bytes = field(default=b"", init=False, repr=False)
+    _prev_expires_at: float = field(default=0.0, init=False, repr=False)
+    _prev_frames_left: int = field(default=0, init=False, repr=False)
+    _closed: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if len(self.tx_key) != 32 or len(self.rx_key) != 32:
@@ -869,9 +878,34 @@ class AES256GCMChannel:
     def _aad(self, direction: str, epoch: int, seq: int) -> bytes:
         return f"{self.suite_id}|{self.qkd_key_id}|{direction}|{epoch}|{seq}".encode("utf-8")
 
+    def _clear_grace_epoch_locked(self) -> None:
+        self._prev_epoch = None
+        self._prev_rx_cipher = None
+        self._prev_rx_seq = 0
+        self._prev_rx_aad_prefix = b""
+        self._prev_expires_at = 0.0
+        self._prev_frames_left = 0
+
+    def clear_grace_epoch(self) -> None:
+        """Deterministically drop any retained previous-epoch decrypt state."""
+        with self._rx_lock:
+            self._clear_grace_epoch_locked()
+
+    def close(self) -> None:
+        """Deterministically tear down active and previous-epoch cipher state."""
+        with self._tx_lock, self._rx_lock:
+            self._closed = True
+            self._clear_grace_epoch_locked()
+            self._control_mac = None
+            self.tx_key = b""
+            self.rx_key = b""
+            self.mac_key = b""
+
     def encrypt_record(self, plaintext: bytes) -> tuple[int, int, bytes]:
         """Encrypt payload with deterministic 96-bit (epoch || seq) nonce using cached AESGCM."""
         with self._tx_lock:
+            if self._closed:
+                raise CryptoEngineError("AES-256-GCM channel is closed")
             if self.epoch < 0 or self.epoch >= (1 << 32):
                 raise CryptoEngineError("AES-256-GCM epoch range exhausted")
             if self.tx_seq < 0 or self.tx_seq >= (1 << 64):
@@ -885,23 +919,49 @@ class AES256GCMChannel:
             return epoch, seq, ct
 
     def decrypt_record(self, epoch: int, seq: int, ciphertext: bytes) -> bytes:
-        """Decrypt payload enforcing strict monotonic sequence numbers (anti-replay)."""
+        """Decrypt payload enforcing strict monotonic sequence numbers & bounded epoch grace window."""
         with self._rx_lock:
+            if self._closed:
+                raise CryptoEngineError("AES-256-GCM channel is closed")
             if epoch < 0 or epoch >= (1 << 32) or seq < 0 or seq >= (1 << 64):
                 raise CryptoEngineError("Out-of-range epoch or sequence value")
-            if epoch != self.epoch:
-                raise CryptoEngineError(f"Epoch mismatch: got {epoch}, expected {self.epoch}")
-            if seq != self.rx_seq:
-                raise CryptoEngineError(f"Sequence replay/out-of-order: got {seq}, expected {self.rx_seq}")
-            nonce = struct.pack(">IQ", epoch, seq)
-            aad = self._rx_aad_prefix + nonce
-            pt = self._rx_cipher.decrypt(nonce, ciphertext, aad)
-            self.rx_seq += 1
-            return pt
+            now = time.monotonic()
+            if self._prev_epoch is not None and (now > self._prev_expires_at or self._prev_frames_left <= 0):
+                self._clear_grace_epoch_locked()
+            if epoch == self.epoch:
+                if seq != self.rx_seq:
+                    raise CryptoEngineError(f"Sequence replay/out-of-order: got {seq}, expected {self.rx_seq}")
+                nonce = struct.pack(">IQ", epoch, seq)
+                aad = self._rx_aad_prefix + nonce
+                pt = self._rx_cipher.decrypt(nonce, ciphertext, aad)
+                self.rx_seq += 1
+                return pt
+            if (
+                self._prev_epoch is not None
+                and self._prev_rx_cipher is not None
+                and epoch == self._prev_epoch
+                and now <= self._prev_expires_at
+                and self._prev_frames_left > 0
+            ):
+                if seq != self._prev_rx_seq:
+                    raise CryptoEngineError(
+                        f"Grace-epoch sequence replay/out-of-order: got {seq}, expected {self._prev_rx_seq}"
+                    )
+                nonce = struct.pack(">IQ", epoch, seq)
+                aad = self._prev_rx_aad_prefix + nonce
+                pt = self._prev_rx_cipher.decrypt(nonce, ciphertext, aad)
+                self._prev_rx_seq += 1
+                self._prev_frames_left -= 1
+                if self._prev_frames_left <= 0:
+                    self._clear_grace_epoch_locked()
+                return pt
+            raise CryptoEngineError(f"Epoch mismatch: got {epoch}, expected {self.epoch}")
 
     def ratchet(self) -> int:
-        """Advance key epoch using HKDF-SHA384 over current keys (forward-secure ratchet)."""
+        """Advance key epoch using HKDF-SHA384 with a bounded RX grace window for in-flight frames."""
         with self._tx_lock, self._rx_lock:
+            if self._closed:
+                raise CryptoEngineError("AES-256-GCM channel is closed")
             next_epoch = self.epoch + 1
             if next_epoch >= (1 << 32):
                 raise CryptoEngineError("Ratchet epoch limit reached; full session re-handshake required")
@@ -926,6 +986,15 @@ class AES256GCMChannel:
                 salt=salt,
                 info=f"QuantumGuard-Ratchet|{self.suite_id}|mac".encode("utf-8"),
             ).derive(self.mac_key)
+            if self.grace_window_sec > 0.0 and self.max_grace_rx_frames > 0:
+                self._prev_epoch = self.epoch
+                self._prev_rx_cipher = self._rx_cipher
+                self._prev_rx_seq = self.rx_seq
+                self._prev_rx_aad_prefix = self._rx_aad_prefix
+                self._prev_expires_at = time.monotonic() + self.grace_window_sec
+                self._prev_frames_left = self.max_grace_rx_frames
+            else:
+                self._clear_grace_epoch_locked()
             self.tx_key = next_tx
             self.rx_key = next_rx
             self.mac_key = next_mac

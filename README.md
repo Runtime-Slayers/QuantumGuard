@@ -1,4 +1,4 @@
-# QuantumGuard (`quantumguard-cnsa2` v0.2.2)
+# QuantumGuard (`quantumguard-cnsa2` v0.2.4)
 
 [![PyPI version](https://img.shields.io/pypi/v/quantumguard-cnsa2.svg)](https://pypi.org/project/quantumguard-cnsa2/)
 [![CI & Tamarin Verification](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/ci.yml/badge.svg)](https://github.com/Runtime-Slayers/QuantumGuard/actions/workflows/ci.yml)
@@ -22,19 +22,18 @@
 Drop QuantumGuard into any repository to scan for quantum-vulnerable cryptography, upload **SARIF 2.1.0** alerts directly to the GitHub **Security** tab, and post an idempotent sticky **Pull Request CBOM compliance table**:
 
 ```yaml
-- uses: Runtime-Slayers/QuantumGuard@feat/github-action-sarif-pr-bot
+- uses: Runtime-Slayers/QuantumGuard@v0.2.4
   with:
     target-path: "."
     policy-tier: "cnsa2-nss" # or "nist-commercial"
 ```
-
-The example uses the feature branch until a release includes the action.
 
 Required job permissions: `contents: read`, `security-events: write`, `pull-requests: write` (fork PRs without write access are skipped gracefully).
 
 - **PR Comment:** Posts or updates a single sticky table (`<!-- quantumguard-cbom-report -->`) showing **Status**, **Policy Tier**, **Crypto Assets Scanned**, **Violations Found**, and top findings with CNSA 2.0 replacements (`SecP384r1MLKEM1024`, `ML-DSA-87`, `AES-256-GCM`).
 - **GitHub Security Tab:** Uploads native SARIF 2.1.0 (`QG-PQC-001`, `QG-CNSA2-002`, `QG-SYM-003`–`005`, `QG-TLS-006`) with file URI, line number, and inline remediation.
 - **Scan errors:** An incomplete scan produces a failed verdict and reports the errors in the PR summary and SARIF, even when policy violations are configured as advisory.
+- **Live TLS Auditing:** Run `quantumguard audit-tls <host[:port]> --json --sarif-out tls.sarif --html-out tls.html` to flag quantum-vulnerable certificate chains and legacy P-256 CA risk ahead of the March 15, 2027 browser cutoff.
 - **Outputs:** `assets-count`, `violations-count`, `cbom-path`, `sarif-path`, `status`.
 
 ---

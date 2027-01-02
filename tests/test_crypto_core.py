@@ -295,7 +295,7 @@ def test_dependent_key_binding_and_aead_ratchet() -> None:
     e3, s3, ct3 = ch_c.encrypt_record(b"post-ratchet-secret")
     assert e3 == 1 and s3 == 0
     assert ch_s.decrypt_record(e3, s3, ct3) == b"post-ratchet-secret"
-    with pytest.raises(CryptoEngineError, match="Epoch mismatch"):
+    with pytest.raises(CryptoEngineError, match=r"Epoch mismatch|Grace-epoch sequence replay"):
         ch_s.decrypt_record(0, 0, ct)
 
 
