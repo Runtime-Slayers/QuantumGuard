@@ -32,7 +32,14 @@ import urllib.parse
 from rich.console import Console
 from rich.table import Table
 
-from quantumguard.cbom_scanner import audit_path, write_cbom_json
+from quantumguard.cbom_scanner import audit_path, generate_cyclonedx_cbom, write_cbom_json
+from quantumguard.sarif import (
+    generate_sarif_report,
+    is_violation_for_tier,
+    render_pr_comment_markdown,
+    violations_for_tier,
+    write_sarif_json,
+)
 from quantumguard.crypto_core import (
     CryptoEngineError,
     Etsi014Client,
@@ -343,28 +350,49 @@ def _cmd_attack_test(args: argparse.Namespace) -> int:
 
 
 def _cmd_audit(args: argparse.Namespace) -> int:
+    policy_tier = args.policy_tier
     report = audit_path(args.path)
     out_file = write_cbom_json(report, args.output) if args.output else None
+    sarif_file = write_sarif_json(report, args.sarif_out, policy_tier=policy_tier) if args.sarif_out else None
+    if args.summary_out:
+        summary_path = Path(args.summary_out)
+        summary_path.parent.mkdir(parents=True, exist_ok=True)
+        summary_path.write_text(
+            render_pr_comment_markdown(report, policy_tier=policy_tier),
+            encoding="utf-8",
+        )
+
+    violations = violations_for_tier(report, policy_tier)
+    exit_code = 1 if violations else 0
+
+    if args.format == "sarif":
+        print(json.dumps(generate_sarif_report(report, policy_tier=policy_tier), indent=2))
+        return exit_code
+    if args.format == "json":
+        print(json.dumps(generate_cyclonedx_cbom(report), indent=2))
+        return exit_code
 
     table = Table(title=f"QuantumGuard CBOM Audit: {args.path}")
     table.add_column("Severity")
     table.add_column("Algorithm", style="cyan")
     table.add_column("Location")
-    table.add_column("CNSA 2.0")
+    table.add_column("Policy" if policy_tier != "cnsa2-nss" else "CNSA 2.0")
     table.add_column("Rule")
     for f in report.findings:
         sev_style = {"CRITICAL": "red", "HIGH": "yellow", "MEDIUM": "magenta", "WARN": "yellow", "INFO": "green"}.get(f.severity, "white")
-        status = "[green]PASS[/]" if f.compliant_cnsa2 else "[red]FAIL[/]"
+        status = "[red]FAIL[/]" if is_violation_for_tier(f, policy_tier) else "[green]PASS[/]"
         table.add_row(f"[{sev_style}]{f.severity}[/]", f.algorithm, f"{f.file_path}:{f.line_number}", status, f.rule_id)
     console.print(table)
 
     console.print(
         f"Scanned {report.scanned_files} files | Assets: {len(report.findings)} | "
-        f"Violations: [bold {'red' if report.violations else 'green'}]{len(report.violations)}[/]"
+        f"Violations: [bold {'red' if violations else 'green'}]{len(violations)}[/]"
     )
     if out_file:
         console.print(f"CycloneDX CBOM written to: [cyan]{out_file}[/]")
-    return report.exit_code
+    if sarif_file:
+        console.print(f"SARIF 2.1.0 report written to: [cyan]{sarif_file}[/]")
+    return exit_code
 
 
 def _cmd_bench(args: argparse.Namespace) -> int:
@@ -550,9 +578,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_atk.add_argument("--seed", type=int, default=42)
     p_atk.add_argument("--spawn-local", action="store_true")
 
-    p_aud = sub.add_parser("audit", aliases=["cbom-scan"], help="Scan directory/file and emit CycloneDX CBOM JSON")
+    p_aud = sub.add_parser("audit", aliases=["cbom-scan"], help="Scan directory/file and emit CycloneDX CBOM JSON / SARIF 2.1.0")
     p_aud.add_argument("path", help="File or directory to audit")
     p_aud.add_argument("--output", "-o", default=None, help="Output path for CycloneDX CBOM JSON")
+    p_aud.add_argument("--sarif-out", default=None, help="Output path for SARIF 2.1.0 JSON report")
+    p_aud.add_argument("--summary-out", default=None, help="Output path for PR Markdown summary comment")
+    p_aud.add_argument(
+        "--format",
+        choices=("table", "json", "sarif"),
+        default="table",
+        help="Stdout output format (default: table)",
+    )
+    p_aud.add_argument(
+        "--policy-tier",
+        choices=("cnsa2-nss", "nist-commercial"),
+        default="cnsa2-nss",
+        help="Compliance policy tier (default: cnsa2-nss)",
+    )
 
     p_bench = sub.add_parser("bench", help="Benchmark FIPS 203/204 handshake & AES-256-GCM throughput")
     p_bench.add_argument("--handshakes", type=int, default=50)

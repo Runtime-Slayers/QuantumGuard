@@ -1,0 +1,226 @@
+name: "QuantumGuard CNSA 2.0 CBOM & SARIF Gate"
+description: "Scan repositories for quantum-vulnerable cryptography, export CycloneDX 1.6 CBOM & SARIF 2.1.0, and post a sticky PR compliance report."
+author: "Runtime-Slayers"
+
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  target-path:
+    description: "File or directory path to audit for cryptographic assets."
+    required: false
+    default: "."
+  policy-tier:
+    description: "Compliance policy tier: cnsa2-nss (strict CNSA 2.0 Category 5) or nist-commercial (allows Level 3+ PQC)."
+    required: false
+    default: "cnsa2-nss"
+  python-version:
+    description: "Python version used to run QuantumGuard."
+    required: false
+    default: "3.12"
+  fail-on-violations:
+    description: "Fail the workflow step when policy violations are detected (true/false)."
+    required: false
+    default: "true"
+  upload-sarif:
+    description: "Upload SARIF 2.1.0 results to the GitHub Security tab (true/false)."
+    required: false
+    default: "true"
+  post-pr-comment:
+    description: "Post or update an idempotent sticky PR comment with the CBOM compliance summary (true/false)."
+    required: false
+    default: "true"
+  github-token:
+    description: "GitHub token used to post the sticky PR comment."
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  assets-count:
+    description: "Total number of cryptographic assets detected."
+    value: ${{ steps.scan.outputs.assets-count }}
+  violations-count:
+    description: "Total number of policy violations under the selected policy tier."
+    value: ${{ steps.scan.outputs.violations-count }}
+  cbom-path:
+    description: "Path to the generated CycloneDX v1.6 CBOM JSON file."
+    value: ${{ steps.scan.outputs.cbom-path }}
+  sarif-path:
+    description: "Path to the generated SARIF 2.1.0 JSON file."
+    value: ${{ steps.scan.outputs.sarif-path }}
+  status:
+    description: "Compliance verdict (PASS or FAIL)."
+    value: ${{ steps.scan.outputs.status }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install QuantumGuard
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        if [ -f "$ACTION_PATH/requirements/runtime.lock.txt" ]; then
+          python -m pip install --no-cache-dir --require-hashes -r "$ACTION_PATH/requirements/runtime.lock.txt"
+          python -m pip install --no-cache-dir --no-deps --no-build-isolation "$ACTION_PATH"
+        else
+          python -m pip install --no-cache-dir "$ACTION_PATH"
+        fi
+
+    - name: Run QuantumGuard CBOM & SARIF Audit
+      id: scan
+      shell: bash
+      env:
+        INPUT_TARGET_PATH: ${{ inputs.target-path }}
+        INPUT_POLICY_TIER: ${{ inputs.policy-tier }}
+        INPUT_FAIL_ON_VIOLATIONS: ${{ inputs.fail-on-violations }}
+      run: |
+        set -euo pipefail
+        case "$INPUT_POLICY_TIER" in
+          cnsa2-nss|nist-commercial) ;;
+          *)
+            echo "::error::Invalid policy-tier '$INPUT_POLICY_TIER'. Expected 'cnsa2-nss' or 'nist-commercial'."
+            exit 2
+            ;;
+        esac
+
+        CBOM_PATH="$RUNNER_TEMP/quantumguard-cbom.json"
+        SARIF_PATH="$RUNNER_TEMP/quantumguard-results.sarif"
+        SUMMARY_PATH="$RUNNER_TEMP/quantumguard-pr-summary.md"
+
+        set +e
+        python -m quantumguard audit "$INPUT_TARGET_PATH" \
+          --policy-tier "$INPUT_POLICY_TIER" \
+          --output "$CBOM_PATH" \
+          --sarif-out "$SARIF_PATH" \
+          --summary-out "$SUMMARY_PATH"
+        SCAN_RC=$?
+        set -e
+
+        if [ "$SCAN_RC" -ne 0 ] && [ "$SCAN_RC" -ne 1 ]; then
+          echo "::error::QuantumGuard scanner exited unexpectedly with code $SCAN_RC."
+          exit "$SCAN_RC"
+        fi
+
+        if [ -f "$SUMMARY_PATH" ]; then
+          cat "$SUMMARY_PATH" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        CBOM_PATH="$CBOM_PATH" SARIF_PATH="$SARIF_PATH" SUMMARY_PATH="$SUMMARY_PATH" python - <<'EOF'
+        import json
+        import os
+        from pathlib import Path
+
+        sarif_path = Path(os.environ["SARIF_PATH"])
+        cbom_path = Path(os.environ["CBOM_PATH"])
+        summary_path = Path(os.environ["SUMMARY_PATH"])
+
+        sarif_data = json.loads(sarif_path.read_text(encoding="utf-8"))
+        run_props = sarif_data["runs"][0]["properties"]
+        assets_count = int(run_props["totalCryptoAssets"])
+        violations_count = int(run_props["violationCount"])
+        status = "FAIL" if violations_count > 0 else "PASS"
+
+        gh_out = Path(os.environ["GITHUB_OUTPUT"])
+        with gh_out.open("a", encoding="utf-8") as fh:
+            fh.write(f"assets-count={assets_count}\n")
+            fh.write(f"violations-count={violations_count}\n")
+            fh.write(f"cbom-path={cbom_path}\n")
+            fh.write(f"sarif-path={sarif_path}\n")
+            fh.write(f"summary-path={summary_path}\n")
+            fh.write(f"sarif-exists={'true' if sarif_path.is_file() else 'false'}\n")
+            fh.write(f"status={status}\n")
+        EOF
+
+    - name: Upload SARIF to GitHub Security Tab
+      if: >-
+        always() &&
+        inputs.upload-sarif == 'true' &&
+        steps.scan.outputs.sarif-exists == 'true' &&
+        (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork != true)
+      uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+      with:
+        sarif_file: ${{ steps.scan.outputs.sarif-path }}
+        category: quantumguard-cbom
+
+    - name: Post Sticky PR CBOM Compliance Comment
+      if: >-
+        always() &&
+        inputs.post-pr-comment == 'true' &&
+        github.event_name == 'pull_request'
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        SUMMARY_PATH: ${{ steps.scan.outputs.summary-path }}
+        IS_FORK_PR: ${{ github.event.pull_request.head.repo.fork == true }}
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const fs = require("fs");
+          const marker = "<!-- quantumguard-cbom-report -->";
+
+          if (process.env.IS_FORK_PR === "true") {
+            core.info("Skipping sticky PR comment on fork pull request without write permissions.");
+            return;
+          }
+
+          const summaryPath = process.env.SUMMARY_PATH;
+          if (!summaryPath || !fs.existsSync(summaryPath)) {
+            core.warning("QuantumGuard summary file not found; skipping PR comment.");
+            return;
+          }
+
+          const body = fs.readFileSync(summaryPath, "utf8");
+          const issue_number = context.payload.pull_request.number;
+          const { owner, repo } = context.repo;
+
+          try {
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner,
+              repo,
+              issue_number,
+              per_page: 100,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner,
+                repo,
+                comment_id: existing.id,
+                body,
+              });
+              core.info(`Updated sticky QuantumGuard PR comment #${existing.id}`);
+            } else {
+              const created = await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number,
+                body,
+              });
+              core.info(`Created sticky QuantumGuard PR comment #${created.data.id}`);
+            }
+          } catch (err) {
+            const status = err && err.status;
+            if (status === 403 || status === 404) {
+              core.warning(`Skipping PR comment due to insufficient permissions (HTTP ${status}).`);
+              return;
+            }
+            throw err;
+          }
+
+    - name: Enforce Policy Gate
+      if: always() && inputs.fail-on-violations == 'true' && steps.scan.outputs.status == 'FAIL'
+      shell: bash
+      env:
+        INPUT_POLICY_TIER: ${{ inputs.policy-tier }}
+        VIOLATIONS_COUNT: ${{ steps.scan.outputs.violations-count }}
+      run: |
+        set -euo pipefail
+        echo "::error::QuantumGuard detected ${VIOLATIONS_COUNT} violation(s) under policy tier '${INPUT_POLICY_TIER}'."
+        exit 1

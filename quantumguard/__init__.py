@@ -43,6 +43,13 @@ from quantumguard.cbom_scanner import (
     audit_path,
     generate_cyclonedx_cbom,
 )
+from quantumguard.sarif import (
+    PR_COMMENT_MARKER,
+    generate_sarif_report,
+    render_pr_comment_markdown,
+    violations_for_tier,
+    write_sarif_json,
+)
 
 __version__ = "0.2.3"
 
@@ -67,6 +74,7 @@ __all__ = [
     "MLKEM1024_EK_BYTES",
     "MLKEM1024_SS_BYTES",
     "P384_POINT_BYTES",
+    "PR_COMMENT_MARKER",
     "SecurityPolicy",
     "SideChannelSuiteReport",
     "SimulatedLEOBB84Provider",
@@ -75,9 +83,13 @@ __all__ = [
     "create_kme_app",
     "derive_hybrid_session_keys",
     "generate_cyclonedx_cbom",
+    "generate_sarif_report",
     "generate_uuidv7",
     "kme_app",
+    "render_pr_comment_markdown",
     "run_tec_91011_suite",
     "verify_fips_sizes",
+    "violations_for_tier",
+    "write_sarif_json",
     "zeroize_bytes",
 ]
