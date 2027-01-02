@@ -283,7 +283,8 @@ def test_action_yml_and_dogfood_workflow_security() -> None:
     dogfood = yaml.safe_load(
         (REPO_ROOT / ".github" / "workflows" / "quantumguard-dogfood.yml").read_text(encoding="utf-8")
     )
-    assert dogfood["permissions"] == {
+    assert dogfood["permissions"] == {"contents": "read"}
+    assert dogfood["jobs"]["quantumguard-dogfood"]["permissions"] == {
         "contents": "read",
         "security-events": "write",
         "pull-requests": "write",

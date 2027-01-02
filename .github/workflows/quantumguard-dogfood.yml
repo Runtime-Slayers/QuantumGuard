@@ -7,14 +7,16 @@ on:
 
 permissions:
   contents: read
-  security-events: write
-  pull-requests: write
 
 jobs:
   quantumguard-dogfood:
     name: Dogfood Composite Action on quantumguard/
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      security-events: write
+      pull-requests: write
 
     steps:
       - name: Checkout repository
