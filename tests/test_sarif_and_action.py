@@ -29,9 +29,15 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 _SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
-def test_sarif_schema_required_fields_and_rule_mapping(tmp_path: Path) -> None:
+def test_sarif_schema_required_fields_and_rule_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Validate SARIF 2.1.0 required fields, deterministic ruleIds, levels, and locations."""
-    sample = tmp_path / "mixed_crypto.py"
+    monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
+    monkeypatch.chdir(tmp_path.parent)
+    target_dir = tmp_path / "nested sources"
+    target_dir.mkdir()
+    sample = target_dir / "mixed_crypto.py"
     sample.write_text(
         "\n".join(
             [
@@ -78,13 +84,16 @@ def test_sarif_schema_required_fields_and_rule_mapping(tmp_path: Path) -> None:
         assert res["message"]["text"]
         assert res["properties"]["remediation"]
         loc = res["locations"][0]["physicalLocation"]
-        assert loc["artifactLocation"]["uri"] == "mixed_crypto.py"
+        assert loc["artifactLocation"]["uri"] == "nested%20sources/mixed_crypto.py"
         assert loc["region"]["startLine"] >= 1
 
-    out_path = write_sarif_json(report, tmp_path / "nested" / "results.sarif", policy_tier="cnsa2-nss")
+    out_path = write_sarif_json(audit_path(target_dir), tmp_path / "nested" / "results.sarif", policy_tier="cnsa2-nss")
     assert out_path.is_file()
     loaded = json.loads(out_path.read_text(encoding="utf-8"))
     assert loaded["version"] == "2.1.0"
+    assert loaded["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"] == {
+        "uri": "nested%20sources/mixed_crypto.py"
+    }
 
     # Under nist-commercial, ML-KEM-768 and ML-DSA-65 (Level 3) are allowed; RSA, MD5, TLS 1.2, ML-KEM-512 remain violations.
     comm_sarif = generate_sarif_report(report, policy_tier="nist-commercial")
@@ -195,11 +204,51 @@ def test_cli_audit_sarif_and_policy_tier_flags(tmp_path: Path, capsys: pytest.Ca
 
     # nist-commercial allows ML-KEM-768 (Level 3)
     rc_comm = cli.main(
-        ["audit", str(target), "--format", "json", "--policy-tier", "nist-commercial"]
+        ["audit", str(target), "--format", "json", "--policy-tier", "nist-commercial", "--output", str(cbom_out)]
     )
     assert rc_comm == 0
     stdout_cbom = json.loads(capsys.readouterr().out)
     assert stdout_cbom["bomFormat"] == "CycloneDX"
+    verdict = stdout_cbom["quantumguard_policy_verdict"]
+    assert verdict["policy_tier"] == "nist-commercial"
+    assert (verdict["status"], verdict["exit_code"], verdict["violation_count"]) == ("PASS", 0, 0)
+    assert verdict["frameworks"]["NSA_CNSA_2_0_Jan2027_PP26_4956"] == "FAIL"
+    assert json.loads(cbom_out.read_text())["quantumguard_policy_verdict"] == verdict
+
+
+def test_commercial_policy_distinguishes_non_python_parameter_sets(tmp_path: Path) -> None:
+    target = tmp_path / "crypto.conf"
+    target.write_text("groups = ML-KEM-768, ML-KEM-512, ML-DSA-65, ML-DSA-44, kyber768\n", encoding="utf-8")
+    report = audit_path(target)
+    assert {(f.algorithm, f.nist_pqc_level) for f in report.violations} == {
+        ("ML-KEM-768", 3), ("ML-KEM-512", 1), ("ML-DSA-65", 3), ("ML-DSA-44", 1), ("Kyber768", 3),
+    }
+    assert {f.algorithm for f in violations_for_tier(report, "nist-commercial")} == {
+        "ML-KEM-512", "ML-DSA-44", "Kyber768",
+    }
+
+
+def test_audit_scan_errors_fail_and_are_reported(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    target = tmp_path / "broken.py"
+    target.write_text("def incomplete(\n", encoding="utf-8")
+    summary = tmp_path / "summary.md"
+    cbom = tmp_path / "cbom.json"
+    assert cli.main([
+        "audit", str(target), "--format", "sarif", "--summary-out", str(summary), "--output", str(cbom),
+    ]) == 1
+    run = json.loads(capsys.readouterr().out)["runs"][0]
+    assert run["results"] == []
+    assert run["properties"]["violationCount"] == 0
+    assert run["properties"]["scanErrorCount"] == 1
+    assert run["properties"]["status"] == "FAIL"
+    invocation = run["invocations"][0]
+    assert invocation["executionSuccessful"] is False
+    assert "ParseError in broken.py" in invocation["toolExecutionNotifications"][0]["message"]["text"]
+    markdown = summary.read_text(encoding="utf-8")
+    assert "FAIL — Scan Incomplete" in markdown
+    assert "ParseError in broken.py" in markdown
+    assert "PASS" not in markdown
+    assert json.loads(cbom.read_text())["quantumguard_policy_verdict"]["exit_code"] == 1
 
 
 def test_action_yml_and_dogfood_workflow_security() -> None:

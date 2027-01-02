@@ -20,7 +20,7 @@ inputs:
     required: false
     default: "3.12"
   fail-on-violations:
-    description: "Fail the workflow step when policy violations are detected (true/false)."
+    description: "Fail the workflow step when policy violations are detected (true/false). Scan errors always fail."
     required: false
     default: "true"
   upload-sarif:
@@ -32,7 +32,7 @@ inputs:
     required: false
     default: "true"
   github-token:
-    description: "GitHub token used to post the sticky PR comment."
+    description: "Workflow token or user token used to post the sticky PR comment."
     required: false
     default: ${{ github.token }}
 
@@ -68,10 +68,10 @@ runs:
       run: |
         set -euo pipefail
         if [ -f "$ACTION_PATH/requirements/runtime.lock.txt" ]; then
-          python -m pip install --no-cache-dir --require-hashes -r "$ACTION_PATH/requirements/runtime.lock.txt"
-          python -m pip install --no-cache-dir --no-deps --no-build-isolation "$ACTION_PATH"
+          python -I -m pip install --no-cache-dir --require-hashes -r "$ACTION_PATH/requirements/runtime.lock.txt"
+          python -I -m pip install --no-cache-dir --no-deps --no-build-isolation "$ACTION_PATH"
         else
-          python -m pip install --no-cache-dir "$ACTION_PATH"
+          python -I -m pip install --no-cache-dir "$ACTION_PATH"
         fi
 
     - name: Run QuantumGuard CBOM & SARIF Audit
@@ -80,7 +80,6 @@ runs:
       env:
         INPUT_TARGET_PATH: ${{ inputs.target-path }}
         INPUT_POLICY_TIER: ${{ inputs.policy-tier }}
-        INPUT_FAIL_ON_VIOLATIONS: ${{ inputs.fail-on-violations }}
       run: |
         set -euo pipefail
         case "$INPUT_POLICY_TIER" in
@@ -91,12 +90,13 @@ runs:
             ;;
         esac
 
-        CBOM_PATH="$RUNNER_TEMP/quantumguard-cbom.json"
-        SARIF_PATH="$RUNNER_TEMP/quantumguard-results.sarif"
-        SUMMARY_PATH="$RUNNER_TEMP/quantumguard-pr-summary.md"
+        REPORT_DIR="$(mktemp -d "$RUNNER_TEMP/quantumguard.XXXXXXXX")"
+        CBOM_PATH="$REPORT_DIR/quantumguard-cbom.json"
+        SARIF_PATH="$REPORT_DIR/quantumguard-results.sarif"
+        SUMMARY_PATH="$REPORT_DIR/quantumguard-pr-summary.md"
 
         set +e
-        python -m quantumguard audit "$INPUT_TARGET_PATH" \
+        python -I -m quantumguard audit "$INPUT_TARGET_PATH" \
           --policy-tier "$INPUT_POLICY_TIER" \
           --output "$CBOM_PATH" \
           --sarif-out "$SARIF_PATH" \
@@ -109,11 +109,15 @@ runs:
           exit "$SCAN_RC"
         fi
 
-        if [ -f "$SUMMARY_PATH" ]; then
-          cat "$SUMMARY_PATH" >> "$GITHUB_STEP_SUMMARY"
-        fi
+        for report in "$CBOM_PATH" "$SARIF_PATH" "$SUMMARY_PATH"; do
+          if [ ! -s "$report" ]; then
+            echo "::error::QuantumGuard did not write all audit reports."
+            exit 1
+          fi
+        done
+        cat "$SUMMARY_PATH" >> "$GITHUB_STEP_SUMMARY"
 
-        CBOM_PATH="$CBOM_PATH" SARIF_PATH="$SARIF_PATH" SUMMARY_PATH="$SUMMARY_PATH" python - <<'EOF'
+        CBOM_PATH="$CBOM_PATH" SARIF_PATH="$SARIF_PATH" SUMMARY_PATH="$SUMMARY_PATH" python -I - <<'EOF'
         import json
         import os
         from pathlib import Path
@@ -126,12 +130,14 @@ runs:
         run_props = sarif_data["runs"][0]["properties"]
         assets_count = int(run_props["totalCryptoAssets"])
         violations_count = int(run_props["violationCount"])
-        status = "FAIL" if violations_count > 0 else "PASS"
+        scan_error_count = int(run_props["scanErrorCount"])
+        status = run_props["status"]
 
         gh_out = Path(os.environ["GITHUB_OUTPUT"])
         with gh_out.open("a", encoding="utf-8") as fh:
             fh.write(f"assets-count={assets_count}\n")
             fh.write(f"violations-count={violations_count}\n")
+            fh.write(f"scan-error-count={scan_error_count}\n")
             fh.write(f"cbom-path={cbom_path}\n")
             fh.write(f"sarif-path={sarif_path}\n")
             fh.write(f"summary-path={summary_path}\n")
@@ -158,6 +164,7 @@ runs:
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
       env:
         SUMMARY_PATH: ${{ steps.scan.outputs.summary-path }}
+        USES_WORKFLOW_TOKEN: ${{ inputs.github-token == github.token }}
         IS_FORK_PR: ${{ github.event.pull_request.head.repo.fork == true }}
       with:
         github-token: ${{ inputs.github-token }}
@@ -181,13 +188,21 @@ runs:
           const { owner, repo } = context.repo;
 
           try {
+            // The workflow's installation token cannot call the authenticated user API.
+            const isWorkflowToken = process.env.USES_WORKFLOW_TOKEN === "true";
+            const reporterId = isWorkflowToken ? null : (await github.rest.users.getAuthenticated()).data.id;
             const comments = await github.paginate(github.rest.issues.listComments, {
               owner,
               repo,
               issue_number,
               per_page: 100,
             });
-            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            const existing = comments.find((c) =>
+              c.body?.split(/\r?\n/, 1)[0] === marker &&
+              (isWorkflowToken
+                ? c.user?.type === "Bot" && c.user.login === "github-actions[bot]"
+                : reporterId != null && c.user?.id === reporterId)
+            );
             if (existing) {
               await github.rest.issues.updateComment({
                 owner,
@@ -207,7 +222,7 @@ runs:
             }
           } catch (err) {
             const status = err && err.status;
-            if (status === 403 || status === 404) {
+            if (status === 401 || status === 403 || status === 404) {
               core.warning(`Skipping PR comment due to insufficient permissions (HTTP ${status}).`);
               return;
             }
@@ -215,12 +230,16 @@ runs:
           }
 
     - name: Enforce Policy Gate
-      if: always() && inputs.fail-on-violations == 'true' && steps.scan.outputs.status == 'FAIL'
+      if: >-
+        always() &&
+        steps.scan.outputs.status == 'FAIL' &&
+        (steps.scan.outputs.scan-error-count != '0' || inputs.fail-on-violations == 'true')
       shell: bash
       env:
         INPUT_POLICY_TIER: ${{ inputs.policy-tier }}
         VIOLATIONS_COUNT: ${{ steps.scan.outputs.violations-count }}
+        SCAN_ERROR_COUNT: ${{ steps.scan.outputs.scan-error-count }}
       run: |
         set -euo pipefail
-        echo "::error::QuantumGuard detected ${VIOLATIONS_COUNT} violation(s) under policy tier '${INPUT_POLICY_TIER}'."
+        echo "::error::QuantumGuard detected ${VIOLATIONS_COUNT} violation(s) and ${SCAN_ERROR_COUNT} scan error(s) under policy tier '${INPUT_POLICY_TIER}'."
         exit 1

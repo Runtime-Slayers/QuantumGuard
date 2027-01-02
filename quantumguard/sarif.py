@@ -12,15 +12,25 @@ Converts a CBOMReport into:
 from __future__ import annotations
 
 import json
+import os
+from html import escape
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
-from quantumguard.cbom_scanner import CBOMReport, CryptoFinding, _QG_VERSION
+from quantumguard.cbom_scanner import (
+    CBOMReport,
+    CryptoFinding,
+    VALID_POLICY_TIERS as VALID_POLICY_TIERS,
+    _QG_VERSION,
+    is_violation_for_tier as is_violation_for_tier,
+    validate_policy_tier as validate_policy_tier,
+    violations_for_tier,
+)
 
 SARIF_SCHEMA_URL = "https://json.schemastore.org/sarif-2.1.0.json"
 SARIF_VERSION = "2.1.0"
 PR_COMMENT_MARKER = "<!-- quantumguard-cbom-report -->"
-VALID_POLICY_TIERS: frozenset[str] = frozenset({"cnsa2-nss", "nist-commercial"})
 
 # Deterministic SARIF rule IDs mapping scanner rules into concise, auditable categories.
 _SCANNER_TO_SARIF_RULE: dict[str, str] = {
@@ -134,33 +144,6 @@ _SARIF_RULE_METADATA: dict[str, dict[str, Any]] = {
 }
 
 
-def validate_policy_tier(policy_tier: str) -> str:
-    """Validate and normalize the policy tier identifier."""
-    tier = policy_tier.strip().lower()
-    if tier not in VALID_POLICY_TIERS:
-        valid = ", ".join(sorted(VALID_POLICY_TIERS))
-        raise ValueError(f"Invalid policy tier {policy_tier!r}; expected one of: {valid}")
-    return tier
-
-
-def is_violation_for_tier(finding: CryptoFinding, policy_tier: str = "cnsa2-nss") -> bool:
-    """Return True if the finding violates the requested policy tier."""
-    tier = validate_policy_tier(policy_tier)
-    if finding.compliant_cnsa2:
-        return False
-    if tier == "nist-commercial":
-        # Commercial tier allows NIST Level 3+ PQC (ML-KEM-768, ML-DSA-65).
-        if finding.rule_id in {"QG-CNSA-002", "QG-CNSA-003"} and finding.nist_pqc_level >= 3:
-            return False
-    return True
-
-
-def violations_for_tier(report: CBOMReport, policy_tier: str = "cnsa2-nss") -> list[CryptoFinding]:
-    """Return all findings that violate the specified policy tier."""
-    tier = validate_policy_tier(policy_tier)
-    return [f for f in report.findings if is_violation_for_tier(f, tier)]
-
-
 def map_sarif_rule_id(finding: CryptoFinding) -> str:
     """Map a scanner CryptoFinding to a deterministic SARIF 2.1.0 ruleId."""
     return _SCANNER_TO_SARIF_RULE.get(finding.rule_id, finding.rule_id)
@@ -217,14 +200,18 @@ def generate_sarif_report(
     rules_by_id: dict[str, dict[str, Any]] = {}
     results: list[dict[str, Any]] = []
 
+    target = Path(report.target_path).resolve()
+    scan_root = target.parent if target.is_file() else target
+    checkout = Path(os.environ.get("GITHUB_WORKSPACE") or Path.cwd()).resolve()
+
     for finding in violations:
         sarif_rule_id = map_sarif_rule_id(finding)
         if sarif_rule_id not in rules_by_id:
             rules_by_id[sarif_rule_id] = _rule_entry(sarif_rule_id, finding)
 
-        physical_location: dict[str, Any] = {
-            "artifactLocation": {"uri": _normalize_uri(finding.file_path)},
-        }
+        artifact = scan_root / finding.file_path
+        uri = quote(artifact.relative_to(checkout).as_posix()) if artifact.is_relative_to(checkout) else artifact.as_uri()
+        physical_location: dict[str, Any] = {"artifactLocation": {"uri": uri}}
         if finding.line_number >= 1:
             region: dict[str, Any] = {"startLine": finding.line_number}
             if finding.evidence:
@@ -271,7 +258,17 @@ def generate_sarif_report(
                     "scannedFiles": report.scanned_files,
                     "totalCryptoAssets": len(report.findings),
                     "violationCount": len(violations),
+                    "scanErrorCount": len(report.errors),
+                    "status": "FAIL" if violations or report.errors else "PASS",
                 },
+                "invocations": [
+                    {
+                        "executionSuccessful": not report.errors,
+                        "toolExecutionNotifications": [
+                            {"level": "error", "message": {"text": error}} for error in report.errors
+                        ],
+                    }
+                ],
                 "results": results,
             }
         ],
@@ -308,8 +305,11 @@ def render_pr_comment_markdown(
     """Render an idempotent sticky PR comment Markdown table with marker."""
     tier = validate_policy_tier(policy_tier)
     violations = violations_for_tier(report, tier)
-    status = "FAIL" if violations else "PASS"
-    badge = "FAIL — Policy Violations Detected" if violations else "PASS — Compliant"
+    status = "FAIL" if violations or report.errors else "PASS"
+    if report.errors:
+        badge = "FAIL — Scan Incomplete"
+    else:
+        badge = "FAIL — Policy Violations Detected" if violations else "PASS — Compliant"
 
     lines = [
         PR_COMMENT_MARKER,
@@ -323,6 +323,14 @@ def render_pr_comment_markdown(
         f"| **Crypto Assets Scanned** | `{len(report.findings)}` |",
         f"| **Violations Found** | `{len(violations)}` |",
     ]
+
+    if report.errors:
+        lines.extend(["", f"#### Scan Errors ({len(report.errors)})", ""])
+        for error in report.errors[:10]:
+            text = error.replace("\r", " ").replace("\n", " ")
+            lines.append(f"- <code>{escape(text[:500])}</code>")
+        if len(report.errors) > 10:
+            lines.append(f"- {len(report.errors) - 10} more error(s) in the SARIF report.")
 
     if violations:
         sev_rank = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "WARN": 3, "WARNING": 3, "INFO": 4}
@@ -351,7 +359,7 @@ def render_pr_comment_markdown(
         if remaining > 0:
             lines.append("")
             lines.append(f"*...and {remaining} more finding(s) in the uploaded SARIF / CycloneDX CBOM report.*")
-    else:
+    elif not report.errors:
         lines.extend(
             [
                 "",

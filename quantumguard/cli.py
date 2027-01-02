@@ -352,7 +352,7 @@ def _cmd_attack_test(args: argparse.Namespace) -> int:
 def _cmd_audit(args: argparse.Namespace) -> int:
     policy_tier = args.policy_tier
     report = audit_path(args.path)
-    out_file = write_cbom_json(report, args.output) if args.output else None
+    out_file = write_cbom_json(report, args.output, policy_tier=policy_tier) if args.output else None
     sarif_file = write_sarif_json(report, args.sarif_out, policy_tier=policy_tier) if args.sarif_out else None
     if args.summary_out:
         summary_path = Path(args.summary_out)
@@ -363,13 +363,13 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         )
 
     violations = violations_for_tier(report, policy_tier)
-    exit_code = 1 if violations else 0
+    exit_code = 1 if violations or report.errors else 0
 
     if args.format == "sarif":
         print(json.dumps(generate_sarif_report(report, policy_tier=policy_tier), indent=2))
         return exit_code
     if args.format == "json":
-        print(json.dumps(generate_cyclonedx_cbom(report), indent=2))
+        print(json.dumps(generate_cyclonedx_cbom(report, policy_tier=policy_tier), indent=2))
         return exit_code
 
     table = Table(title=f"QuantumGuard CBOM Audit: {args.path}")
@@ -388,6 +388,10 @@ def _cmd_audit(args: argparse.Namespace) -> int:
         f"Scanned {report.scanned_files} files | Assets: {len(report.findings)} | "
         f"Violations: [bold {'red' if violations else 'green'}]{len(violations)}[/]"
     )
+    if report.errors:
+        console.print(f"[bold red]Scan incomplete:[/] {len(report.errors)} error(s)")
+        for error in report.errors:
+            console.print(error, markup=False, highlight=False)
     if out_file:
         console.print(f"CycloneDX CBOM written to: [cyan]{out_file}[/]")
     if sarif_file:

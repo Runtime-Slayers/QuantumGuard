@@ -22,16 +22,19 @@
 Drop QuantumGuard into any repository to scan for quantum-vulnerable cryptography, upload **SARIF 2.1.0** alerts directly to the GitHub **Security** tab, and post an idempotent sticky **Pull Request CBOM compliance table**:
 
 ```yaml
-- uses: Runtime-Slayers/QuantumGuard@v0.2.3
+- uses: Runtime-Slayers/QuantumGuard@feat/github-action-sarif-pr-bot
   with:
     target-path: "."
     policy-tier: "cnsa2-nss" # or "nist-commercial"
 ```
 
+The example uses the feature branch until a release includes the action.
+
 Required job permissions: `contents: read`, `security-events: write`, `pull-requests: write` (fork PRs without write access are skipped gracefully).
 
 - **PR Comment:** Posts or updates a single sticky table (`<!-- quantumguard-cbom-report -->`) showing **Status**, **Policy Tier**, **Crypto Assets Scanned**, **Violations Found**, and top findings with CNSA 2.0 replacements (`SecP384r1MLKEM1024`, `ML-DSA-87`, `AES-256-GCM`).
 - **GitHub Security Tab:** Uploads native SARIF 2.1.0 (`QG-PQC-001`, `QG-CNSA2-002`, `QG-SYM-003`–`005`, `QG-TLS-006`) with file URI, line number, and inline remediation.
+- **Scan errors:** An incomplete scan produces a failed verdict and reports the errors in the PR summary and SARIF, even when policy violations are configured as advisory.
 - **Outputs:** `assets-count`, `violations-count`, `cbom-path`, `sarif-path`, `status`.
 
 ---
