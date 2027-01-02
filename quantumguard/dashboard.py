@@ -58,7 +58,7 @@ async def _dashboard_lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="QuantumGuard CNSA 2.0 + ETSI 014 Console",
-    version="0.2.3",
+    version="0.2.4",
     description="Live CNSA 2.0 Hybrid PQC + ETSI GS QKD 014 Transport, Downgrade Firewall & CBOM Gate",
     lifespan=_dashboard_lifespan,
 )

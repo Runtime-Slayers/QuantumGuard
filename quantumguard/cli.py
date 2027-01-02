@@ -8,6 +8,7 @@ Subcommands:
 - connect           Connect client (one-shot echo test or local port-forwarding bridge)
 - attack-test       Run 1,000+ live adversarial downgrade/replay/Key-ID-swap attacks
 - audit / cbom-scan Recursively scan code/configs for CycloneDX CBOM & CNSA 2.0 gate
+- audit-tls         Inspect live TLS endpoint & flag legacy P-256 CA risk (Mar 15, 2027)
 - bench             Run live FIPS 203/204, localhost handshake, and AES-256-GCM throughput benchmarks
 - demo              Start interactive FastAPI security console
 - kme-mock          Start live ETSI GS QKD 014 HTTP mock KME server
@@ -32,7 +33,14 @@ import urllib.parse
 from rich.console import Console
 from rich.table import Table
 
-from quantumguard.cbom_scanner import audit_path, write_cbom_json
+from quantumguard.cbom_scanner import audit_path, generate_cyclonedx_cbom, write_cbom_json
+from quantumguard.sarif import (
+    generate_sarif_report,
+    is_violation_for_tier,
+    render_pr_comment_markdown,
+    violations_for_tier,
+    write_sarif_json,
+)
 from quantumguard.crypto_core import (
     CryptoEngineError,
     Etsi014Client,
@@ -47,6 +55,11 @@ from quantumguard.sidechannel import (
     DEFAULT_WARMUP_SAMPLES,
     WELCH_T_THRESHOLD,
     run_tec_91011_suite,
+)
+from quantumguard.tls_auditor import (
+    audit_tls_endpoint,
+    write_tls_html_report,
+    write_tls_sarif_json,
 )
 from quantumguard.tunnel import TunnelClient, TunnelServer, run_local_proxy_bridge
 
@@ -343,28 +356,116 @@ def _cmd_attack_test(args: argparse.Namespace) -> int:
 
 
 def _cmd_audit(args: argparse.Namespace) -> int:
+    policy_tier = args.policy_tier
     report = audit_path(args.path)
-    out_file = write_cbom_json(report, args.output) if args.output else None
+    out_file = write_cbom_json(report, args.output, policy_tier=policy_tier) if args.output else None
+    sarif_file = write_sarif_json(report, args.sarif_out, policy_tier=policy_tier) if args.sarif_out else None
+    if args.summary_out:
+        summary_path = Path(args.summary_out)
+        summary_path.parent.mkdir(parents=True, exist_ok=True)
+        summary_path.write_text(
+            render_pr_comment_markdown(report, policy_tier=policy_tier),
+            encoding="utf-8",
+        )
+
+    violations = violations_for_tier(report, policy_tier)
+    exit_code = 1 if violations or report.errors else 0
+
+    if args.format == "sarif":
+        print(json.dumps(generate_sarif_report(report, policy_tier=policy_tier), indent=2))
+        return exit_code
+    if args.format == "json":
+        print(json.dumps(generate_cyclonedx_cbom(report, policy_tier=policy_tier), indent=2))
+        return exit_code
 
     table = Table(title=f"QuantumGuard CBOM Audit: {args.path}")
     table.add_column("Severity")
     table.add_column("Algorithm", style="cyan")
     table.add_column("Location")
-    table.add_column("CNSA 2.0")
+    table.add_column("Policy" if policy_tier != "cnsa2-nss" else "CNSA 2.0")
     table.add_column("Rule")
     for f in report.findings:
         sev_style = {"CRITICAL": "red", "HIGH": "yellow", "MEDIUM": "magenta", "WARN": "yellow", "INFO": "green"}.get(f.severity, "white")
-        status = "[green]PASS[/]" if f.compliant_cnsa2 else "[red]FAIL[/]"
+        status = "[red]FAIL[/]" if is_violation_for_tier(f, policy_tier) else "[green]PASS[/]"
         table.add_row(f"[{sev_style}]{f.severity}[/]", f.algorithm, f"{f.file_path}:{f.line_number}", status, f.rule_id)
     console.print(table)
 
     console.print(
         f"Scanned {report.scanned_files} files | Assets: {len(report.findings)} | "
-        f"Violations: [bold {'red' if report.violations else 'green'}]{len(report.violations)}[/]"
+        f"Violations: [bold {'red' if violations else 'green'}]{len(violations)}[/]"
     )
+    if report.errors:
+        console.print(f"[bold red]Scan incomplete:[/] {len(report.errors)} error(s)")
+        for error in report.errors:
+            console.print(error, markup=False, highlight=False)
     if out_file:
         console.print(f"CycloneDX CBOM written to: [cyan]{out_file}[/]")
-    return report.exit_code
+    if sarif_file:
+        console.print(f"SARIF 2.1.0 report written to: [cyan]{sarif_file}[/]")
+    return exit_code
+
+
+def _cmd_audit_tls(args: argparse.Namespace) -> int:
+    try:
+        report = audit_tls_endpoint(args.target, timeout=args.timeout)
+    except ValueError as exc:
+        console.print(f"[bold red]Error:[/] {exc}")
+        return 2
+
+    if args.sarif_out:
+        write_tls_sarif_json(report, args.sarif_out)
+    if args.html_out:
+        write_tls_html_report(report, args.html_out)
+
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        summary = Table(title=f"QuantumGuard TLS Audit: {report.host}:{report.port}")
+        summary.add_column("Metric", style="cyan")
+        summary.add_column("Value")
+        summary.add_row("TLS Version", report.negotiated_tls_version)
+        summary.add_row("Cipher Suite", f"{report.cipher_name} ({report.cipher_bits}-bit)")
+        summary.add_row("CNSA 2.0 (NSS) Ready", "[green]YES[/]" if report.cnsa2_nss_ready else "[red]NO[/]")
+        summary.add_row("NIST Commercial Ready", "[green]YES[/]" if report.nist_commercial_ready else "[red]NO[/]")
+        summary.add_row(
+            "Legacy P-256 CA Risk (Mar 15, 2027)",
+            "[red]AT RISK[/]" if report.legacy_p256_ca_risk else "[green]CLEAR[/]",
+        )
+        console.print(summary)
+        if report.certificates:
+            cert_tbl = Table(title="Certificate Chain")
+            cert_tbl.add_column("Role")
+            cert_tbl.add_column("Public Key")
+            cert_tbl.add_column("Expiry (UTC)")
+            cert_tbl.add_column("Quantum-Vuln")
+            cert_tbl.add_column("P-256/RSA<3072")
+            for c in report.certificates:
+                cert_tbl.add_row(
+                    c.position,
+                    f"{c.public_key_algorithm} ({c.curve_or_key_size})",
+                    f"{c.not_after} ({c.days_until_expiry}d)",
+                    "[red]YES[/]" if c.quantum_vulnerable else "[green]NO[/]",
+                    "[red]YES[/]" if c.legacy_p256_risk else "[green]NO[/]",
+                )
+            console.print(cert_tbl)
+        if report.findings:
+            f_tbl = Table(title="Findings")
+            f_tbl.add_column("Rule")
+            f_tbl.add_column("Severity")
+            f_tbl.add_column("Message")
+            for f in report.findings:
+                f_tbl.add_row(f.rule_id, f.severity, f.message)
+            console.print(f_tbl)
+        if args.sarif_out:
+            console.print(f"SARIF 2.1.0 report written to: [cyan]{args.sarif_out}[/]")
+        if args.html_out:
+            console.print(f"HTML report written to: [cyan]{args.html_out}[/]")
+
+    if report.error:
+        return 2
+    if args.policy_tier == "nist-commercial":
+        return 0 if report.nist_commercial_ready else 1
+    return 0 if report.cnsa2_nss_ready else 1
 
 
 def _cmd_bench(args: argparse.Namespace) -> int:
@@ -550,9 +651,39 @@ def build_parser() -> argparse.ArgumentParser:
     p_atk.add_argument("--seed", type=int, default=42)
     p_atk.add_argument("--spawn-local", action="store_true")
 
-    p_aud = sub.add_parser("audit", aliases=["cbom-scan"], help="Scan directory/file and emit CycloneDX CBOM JSON")
+    p_aud = sub.add_parser("audit", aliases=["cbom-scan"], help="Scan directory/file and emit CycloneDX CBOM JSON / SARIF 2.1.0")
     p_aud.add_argument("path", help="File or directory to audit")
     p_aud.add_argument("--output", "-o", default=None, help="Output path for CycloneDX CBOM JSON")
+    p_aud.add_argument("--sarif-out", default=None, help="Output path for SARIF 2.1.0 JSON report")
+    p_aud.add_argument("--summary-out", default=None, help="Output path for PR Markdown summary comment")
+    p_aud.add_argument(
+        "--format",
+        choices=("table", "json", "sarif"),
+        default="table",
+        help="Stdout output format (default: table)",
+    )
+    p_aud.add_argument(
+        "--policy-tier",
+        choices=("cnsa2-nss", "nist-commercial"),
+        default="cnsa2-nss",
+        help="Compliance policy tier (default: cnsa2-nss)",
+    )
+
+    p_aud_tls = sub.add_parser(
+        "audit-tls",
+        help="Read-only live TLS & legacy P-256 CA certificate auditor (Mar 15, 2027 cutoff)",
+    )
+    p_aud_tls.add_argument("target", help="Target host or host:port (default port 443)")
+    p_aud_tls.add_argument("--timeout", type=float, default=10.0, help="Connection timeout in seconds")
+    p_aud_tls.add_argument("--json", action="store_true", help="Emit JSON report to stdout")
+    p_aud_tls.add_argument("--sarif-out", default=None, help="Write SARIF 2.1.0 report JSON")
+    p_aud_tls.add_argument("--html-out", default=None, help="Write standalone single-file HTML report")
+    p_aud_tls.add_argument(
+        "--policy-tier",
+        choices=("cnsa2-nss", "nist-commercial"),
+        default="cnsa2-nss",
+        help="Policy tier used for exit code (default: cnsa2-nss)",
+    )
 
     p_bench = sub.add_parser("bench", help="Benchmark FIPS 203/204 handshake & AES-256-GCM throughput")
     p_bench.add_argument("--handshakes", type=int, default=50)
@@ -590,6 +721,7 @@ def main(argv: list[str] | None = None) -> int:
         "attack-test": _cmd_attack_test,
         "audit": _cmd_audit,
         "cbom-scan": _cmd_audit,
+        "audit-tls": _cmd_audit_tls,
         "bench": _cmd_bench,
         "demo": _cmd_demo,
         "kme-mock": _cmd_kme_mock,

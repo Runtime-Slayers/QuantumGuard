@@ -26,6 +26,7 @@ import secrets
 import socket
 import struct
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -48,11 +49,14 @@ from quantumguard.crypto_core import (
     responder_encapsulate_hybrid,
 )
 from quantumguard.guard import (
+    BIN_CLIENT_HELLO_MAX_BYTES,
+    BIN_CLIENT_HELLO_MIN_BYTES,
     DowngradeBlockedError,
     HandshakeFirewall,
     SecurityPolicy,
     encode_client_hello_bin,
     encode_server_hello_bin,
+    precheck_client_hello_header,
 )
 
 FRAME_MAGIC: bytes = b"QG2\x01"
@@ -271,6 +275,20 @@ def _raise_nofile_soft_limit() -> None:
         pass
 
 
+_PREAUTH_PUBLIC_REASONS: dict[str, str] = {
+    "ERR_SERVER_BUSY": "Server busy",
+    "ERR_RATE_LIMITED": "Rate limit exceeded",
+    "ERR_JUNK_HELLO": "Handshake rejected",
+    "ERR_UNEXPECTED_FRAME": "Unexpected frame",
+    "ERR_MISSING_CLIENT_FINISH": "Handshake aborted",
+    "ERR_BAD_FINISH_FORMAT": "Handshake rejected",
+    "ERR_FINISH_HMAC_FAIL": "Handshake rejected",
+    "ERR_WC_MAC_FAIL": "Handshake rejected",
+    "ERR_CRYPTO_POLICY": "Policy rejected",
+    "ERR_INTERNAL": "Internal protocol error",
+}
+
+
 class TunnelServer:
     """Asyncio CNSA 2.0 + ETSI 014 encrypted tunnel server & firewall."""
 
@@ -287,6 +305,8 @@ class TunnelServer:
         max_preauth: int = 32,
         max_preauth_per_ip: int = 8,
         preauth_timeout_sec: float = 1.0,
+        max_preauth_rate_per_ip: int = 600,
+        preauth_rate_window_sec: float = 1.0,
     ) -> None:
         self.host = host
         self.port = port
@@ -300,18 +320,39 @@ class TunnelServer:
         self.max_preauth = max(1, max_preauth)
         self.max_preauth_per_ip = max(1, max_preauth_per_ip)
         self.preauth_timeout_sec = max(0.1, preauth_timeout_sec)
+        self.max_preauth_rate_per_ip = max(0, max_preauth_rate_per_ip)
+        self.preauth_rate_window_sec = max(0.1, preauth_rate_window_sec)
         self._server: asyncio.AbstractServer | None = None
         self.active_port: int = port
         self.completed_handshakes: int = 0
         self.rejected_over_cap: int = 0
+        self.rejected_rate_limited: int = 0
+        self.rejected_junk_hellos: int = 0
         self.last_telemetry: HandshakeTelemetry | None = None
         self._active_connections: int = 0
         self._active_preauth: int = 0
         self._preauth_by_ip: dict[str, int] = {}
+        self._preauth_rates: dict[str, deque[float]] = {}
         self._last_emfile_log: float = 0.0
         self._prev_exception_handler: Any = None
         self._handler_loop: asyncio.AbstractEventLoop | None = None
         self._exception_handler_installed: bool = False
+
+    def _allow_preauth_rate(self, peer_ip: str) -> bool:
+        if self.max_preauth_rate_per_ip <= 0:
+            return True
+        now = time.monotonic()
+        cutoff = now - self.preauth_rate_window_sec
+        if len(self._preauth_rates) >= 4096 and peer_ip not in self._preauth_rates:
+            oldest_ip = next(iter(self._preauth_rates))
+            self._preauth_rates.pop(oldest_ip, None)
+        bucket = self._preauth_rates.setdefault(peer_ip, deque())
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= self.max_preauth_rate_per_ip:
+            return False
+        bucket.append(now)
+        return True
 
     def _log_rate_limited(self, msg: str) -> None:
         now = time.monotonic()
@@ -357,14 +398,36 @@ class TunnelServer:
         async with self._server:
             await self._server.serve_forever()
 
-    async def _abort(self, writer: asyncio.StreamWriter, code: str, detail: str) -> None:
+    async def _abort(
+        self,
+        writer: asyncio.StreamWriter,
+        code: str,
+        detail: str = "",
+        channel: AES256GCMChannel | None = None,
+    ) -> None:
+        """Send non-oracle alert frame; AEAD-seal unconditionally once post-handshake channel exists (N7)."""
+        _ = detail  # Intentionally never echoed on wire to prevent error/oracle leakage.
+        safe_code = code if code in _PREAUTH_PUBLIC_REASONS else "ERR_PROTOCOL_ABORT"
         with contextlib.suppress(Exception):
-            payload = f"{code}: {detail}".encode("utf-8", errors="ignore")
-            await _write_frame(writer, FT_ALERT_ABORT, payload)
+            if channel is not None:
+                await _write_control_frame(writer, FT_ALERT_ABORT, safe_code.encode("ascii"), channel)
+            else:
+                public_reason = _PREAUTH_PUBLIC_REASONS.get(safe_code, "Handshake rejected")
+                payload = f"{safe_code}: {public_reason}".encode("utf-8", errors="ignore")
+                await _write_frame(writer, FT_ALERT_ABORT, payload)
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = writer.get_extra_info("peername")
         peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else "unknown"
+
+        # Fix N5: Cheap per-IP pre-auth rate limit before allocating crypto or handshake slots.
+        if not self._allow_preauth_rate(peer_ip):
+            self.rejected_rate_limited += 1
+            self._log_rate_limited(f"TunnelServer pre-auth rate limit reached (peer={peer_ip}); sending ERR_RATE_LIMITED")
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self._abort(writer, "ERR_RATE_LIMITED"), timeout=0.2)
+            await close_writer_bounded(writer, timeout=0.5)
+            return
 
         # Fix F1 & F2: Enforce global, pre-auth, and per-IP pre-auth connection caps before allocating crypto work.
         ip_count = self._preauth_by_ip.get(peer_ip, 0)
@@ -392,6 +455,7 @@ class TunnelServer:
         self._active_preauth += 1
         self._preauth_by_ip[peer_ip] = ip_count + 1
         in_preauth = True
+        active_channel: AES256GCMChannel | None = None
 
         def _release_preauth() -> None:
             nonlocal in_preauth
@@ -408,17 +472,26 @@ class TunnelServer:
         wire_bytes = 0
         _enable_tcp_nodelay(writer)
         try:
-            # 1. Read & Firewall-check binary CLIENT_HELLO (strict 64 KiB pre-auth frame ceiling & tight timeout)
+            # 1. Read & cheap O(1) pre-crypto gate on CLIENT_HELLO (Fix N5: drop junk before PQC/KEM)
             ftype, ch_bytes = await _read_frame(
                 reader, timeout=self.preauth_timeout_sec, max_bytes=PRE_AUTH_MAX_FRAME_BYTES
             )
             wire_bytes += FRAME_HEADER_BYTES + len(ch_bytes)
             if ftype != FT_CLIENT_HELLO:
-                await self._abort(writer, "ERR_UNEXPECTED_FRAME", f"Expected CLIENT_HELLO, got {ftype}")
+                await self._abort(writer, "ERR_UNEXPECTED_FRAME")
+                return
+            ok_hdr, hdr_reason = precheck_client_hello_header(ch_bytes)
+            if not ok_hdr:
+                self.rejected_junk_hellos += 1
+                self._log_rate_limited(
+                    f"TunnelServer rejected junk CLIENT_HELLO pre-crypto (len={len(ch_bytes)}, "
+                    f"bounds={BIN_CLIENT_HELLO_MIN_BYTES}..{BIN_CLIENT_HELLO_MAX_BYTES})"
+                )
+                await self._abort(writer, hdr_reason)
                 return
             decision, ch = self.firewall.inspect_client_hello_bin(ch_bytes)
             if not decision.allowed or ch is None:
-                await self._abort(writer, decision.reason_code, decision.detail)
+                await self._abort(writer, "ERR_CRYPTO_POLICY")
                 return
 
             suite_id = ch.suite_id
@@ -503,6 +576,7 @@ class TunnelServer:
             wire_bytes += FRAME_HEADER_BYTES + len(ack_payload)
 
             channel = AES256GCMChannel.from_session_material("server", mat)
+            active_channel = channel
             _release_preauth()
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             self.completed_handshakes += 1
@@ -532,13 +606,15 @@ class TunnelServer:
                 await asyncio.sleep(0.05)
             else:
                 self._log_rate_limited(f"TunnelServer socket error: {exc.errno}")
-        except (CryptoEngineError, DowngradeBlockedError) as exc:
-            await self._abort(writer, "ERR_CRYPTO_POLICY", str(exc))
+        except (CryptoEngineError, DowngradeBlockedError):
+            await self._abort(writer, "ERR_CRYPTO_POLICY", channel=active_channel)
         except Exception:
             self._log_rate_limited("TunnelServer unexpected error while handling peer")
-            await self._abort(writer, "ERR_INTERNAL", "Internal protocol error")
+            await self._abort(writer, "ERR_INTERNAL", channel=active_channel)
         finally:
             _release_preauth()
+            if active_channel is not None:
+                active_channel.close()
             self._active_connections = max(0, self._active_connections - 1)
             await close_writer_bounded(writer)
 
@@ -685,30 +761,31 @@ class TunnelClient:
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, AES256GCMChannel, HandshakeTelemetry]:
         t0 = time.perf_counter()
         wire_bytes = 0
+        # Prepare QKD key & signed CLIENT_HELLO before opening TCP so we never occupy a server pre-auth slot during KME I/O.
+        if self.suite_id == CNSA2_SUITE_HYBRID_QKD:
+            try:
+                qkd_key = self.key_provider.get_key(slave_sae_id=target_sae_id, size_bits=256)
+            except (httpx.HTTPStatusError, httpx.RequestError) as exc:
+                raise DowngradeBlockedError("ERR_KME_ERROR", f"KME key fetch failed ({type(exc).__name__})") from exc
+            qkd_key_id = qkd_key.key_id
+            qkd_key_bytes = qkd_key.key_bytes
+            qkd_qber = qkd_key.qber
+            qkd_loss_db = qkd_key.channel_loss_db
+        else:
+            qkd_key_id = ""
+            qkd_key_bytes = b""
+            qkd_qber = 0.0
+            qkd_loss_db = 0.0
+        eph = HybridEphemeralInitiator.generate()
+        ch_bytes, ch_decoded = encode_client_hello_bin(
+            identity=self.identity,
+            suite_id=self.suite_id,
+            hybrid_share=eph.client_share,
+            qkd_key_id=qkd_key_id,
+        )
         reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout)
         _enable_tcp_nodelay(writer)
         try:
-            if self.suite_id == CNSA2_SUITE_HYBRID_QKD:
-                try:
-                    qkd_key = self.key_provider.get_key(slave_sae_id=target_sae_id, size_bits=256)
-                except (httpx.HTTPStatusError, httpx.RequestError) as exc:
-                    raise DowngradeBlockedError("ERR_KME_ERROR", f"KME key fetch failed ({type(exc).__name__})") from exc
-                qkd_key_id = qkd_key.key_id
-                qkd_key_bytes = qkd_key.key_bytes
-                qkd_qber = qkd_key.qber
-                qkd_loss_db = qkd_key.channel_loss_db
-            else:
-                qkd_key_id = ""
-                qkd_key_bytes = b""
-                qkd_qber = 0.0
-                qkd_loss_db = 0.0
-            eph = HybridEphemeralInitiator.generate()
-            ch_bytes, ch_decoded = encode_client_hello_bin(
-                identity=self.identity,
-                suite_id=self.suite_id,
-                hybrid_share=eph.client_share,
-                qkd_key_id=qkd_key_id,
-            )
             await _write_frame(writer, FT_CLIENT_HELLO, ch_bytes)
             wire_bytes += FRAME_HEADER_BYTES + len(ch_bytes)
 

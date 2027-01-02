@@ -25,7 +25,7 @@ from typing import Any
 try:
     _QG_VERSION = _pkg_version("quantumguard-cnsa2")
 except PackageNotFoundError:
-    _QG_VERSION = "0.2.2"
+    _QG_VERSION = "0.2.4"
 
 SCAN_EXTENSIONS: frozenset[str] = frozenset(
     {".py", ".c", ".cpp", ".h", ".js", ".ts", ".yml", ".yaml", ".conf"}
@@ -73,13 +73,46 @@ class CBOMReport:
 
     @property
     def exit_code(self) -> int:
-        return 1 if self.violations else 0
+        return 1 if self.violations or self.errors else 0
 
     def summary_counts(self) -> dict[str, int]:
         counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "INFO": 0}
         for f in self.findings:
             counts[f.severity] = counts.get(f.severity, 0) + 1
         return counts
+
+
+VALID_POLICY_TIERS: frozenset[str] = frozenset({"cnsa2-nss", "nist-commercial"})
+
+
+def validate_policy_tier(policy_tier: str) -> str:
+    """Validate and normalize the policy tier identifier."""
+    tier = policy_tier.strip().lower()
+    if tier not in VALID_POLICY_TIERS:
+        valid = ", ".join(sorted(VALID_POLICY_TIERS))
+        raise ValueError(f"Invalid policy tier {policy_tier!r}; expected one of: {valid}")
+    return tier
+
+
+def is_violation_for_tier(finding: CryptoFinding, policy_tier: str = "cnsa2-nss") -> bool:
+    """Return True if the finding violates the requested policy tier."""
+    tier = validate_policy_tier(policy_tier)
+    if finding.compliant_cnsa2:
+        return False
+    if tier == "nist-commercial":
+        # Commercial tier allows NIST Level 3+ PQC (ML-KEM-768, ML-DSA-65).
+        if finding.nist_pqc_level >= 3:
+            if finding.rule_id in {"QG-CNSA-002", "QG-CNSA-003"}:
+                return False
+            if finding.rule_id == "QG-EXT-SUBPQC" and finding.algorithm in {"ML-KEM-768", "ML-DSA-65"}:
+                return False
+    return True
+
+
+def violations_for_tier(report: CBOMReport, policy_tier: str = "cnsa2-nss") -> list[CryptoFinding]:
+    """Return all findings that violate the specified policy tier."""
+    tier = validate_policy_tier(policy_tier)
+    return [f for f in report.findings if is_violation_for_tier(f, tier)]
 
 
 def _attr_chain(node: ast.AST) -> str:
@@ -926,18 +959,35 @@ def _scan_non_python_file(path: Path, rel_path: str) -> list[CryptoFinding]:
         for rule in _NON_PY_RULES:
             if ext_key not in rule.extensions:
                 continue
-            if rule.pattern.search(bounded_line):
+            if rule.rule_id == "QG-EXT-SUBPQC":
+                # Keep distinct parameter sets on the same configuration line.
+                variants: dict[str, int] = {}
+                for match in rule.pattern.finditer(bounded_line):
+                    token = match[0].lower().replace("-", "").replace("_", "")
+                    if token.startswith("mlkem"):
+                        algorithm = f"ML-KEM-{token[5:]}"
+                    elif token.startswith("mldsa"):
+                        algorithm = f"ML-DSA-{token[5:]}"
+                    else:
+                        # Legacy Kyber identifiers do not establish FIPS 203 compliance.
+                        algorithm = f"Kyber{token[5:]}"
+                    variants[algorithm] = 3 if algorithm.endswith(("768", "65")) else 1
+            elif rule.pattern.search(bounded_line):
+                variants = {rule.algorithm: rule.nist_level}
+            else:
+                continue
+            for algorithm, nist_level in variants.items():
                 findings.append(
                     CryptoFinding(
                         file_path=rel_path,
                         line_number=idx,
-                        algorithm=rule.algorithm,
+                        algorithm=algorithm,
                         primitive=rule.primitive,
                         severity=rule.severity,
                         compliant_cnsa2=rule.compliant,
                         compliant_eo14412=rule.compliant,
                         compliant_india_cii=rule.compliant,
-                        nist_pqc_level=rule.nist_level,
+                        nist_pqc_level=nist_level,
                         evidence=stripped[:120],
                         remediation=rule.remediation,
                         rule_id=rule.rule_id,
@@ -978,7 +1028,9 @@ def audit_path(target: str | Path) -> CBOMReport:
     return report
 
 
-def generate_cyclonedx_cbom(report: CBOMReport) -> dict[str, Any]:
+def generate_cyclonedx_cbom(
+    report: CBOMReport, *, policy_tier: str = "cnsa2-nss"
+) -> dict[str, Any]:
     """Serialize CBOMReport into CycloneDX v1.6 JSON mapped to CNSA 2.0, EO 14412 & India CII."""
     components: list[dict[str, Any]] = []
     for idx, f in enumerate(report.findings, start=1):
@@ -1014,7 +1066,10 @@ def generate_cyclonedx_cbom(report: CBOMReport) -> dict[str, Any]:
             }
         )
 
-    violations = report.violations
+    tier = validate_policy_tier(policy_tier)
+    violations = violations_for_tier(report, tier)
+    exit_code = 1 if violations or report.errors else 0
+    strict_status = "FAIL" if report.exit_code else "PASS"
     return {
         "bomFormat": "CycloneDX",
         "specVersion": "1.6",
@@ -1026,17 +1081,19 @@ def generate_cyclonedx_cbom(report: CBOMReport) -> dict[str, Any]:
             "component": {"type": "application", "name": Path(report.target_path).name},
         },
         "quantumguard_policy_verdict": {
-            "status": "FAIL" if violations else "PASS",
-            "exit_code": report.exit_code,
+            "policy_tier": tier,
+            "status": "FAIL" if exit_code else "PASS",
+            "exit_code": exit_code,
+            "scan_errors": report.errors,
             "scanned_files": report.scanned_files,
             "total_crypto_assets": len(report.findings),
             "violation_count": len(violations),
-            "compliant_asset_count": len(report.compliant_assets),
+            "compliant_asset_count": len(report.findings) - len(violations),
             "severity_breakdown": report.summary_counts(),
             "frameworks": {
-                "NSA_CNSA_2_0_Jan2027_PP26_4956": "FAIL" if violations else "PASS",
-                "US_EO_14412_Dec2030_2031": "FAIL" if violations else "PASS",
-                "India_CERT_In_DST_CII_FY2027_28": "FAIL" if violations else "PASS",
+                "NSA_CNSA_2_0_Jan2027_PP26_4956": strict_status,
+                "US_EO_14412_Dec2030_2031": strict_status,
+                "India_CERT_In_DST_CII_FY2027_28": strict_status,
             },
         },
         "components": components,
@@ -1044,9 +1101,11 @@ def generate_cyclonedx_cbom(report: CBOMReport) -> dict[str, Any]:
     }
 
 
-def write_cbom_json(report: CBOMReport, output_path: str | Path) -> Path:
+def write_cbom_json(
+    report: CBOMReport, output_path: str | Path, *, policy_tier: str = "cnsa2-nss"
+) -> Path:
     dest = Path(output_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    payload = generate_cyclonedx_cbom(report)
+    payload = generate_cyclonedx_cbom(report, policy_tier=policy_tier)
     dest.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return dest

@@ -1,0 +1,44 @@
+name: QuantumGuard Dogfood (Action + SARIF + PR Bot)
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+  pull-requests: write
+
+jobs:
+  quantumguard-dogfood:
+    name: Dogfood Composite Action on quantumguard/
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run QuantumGuard Composite Action
+        id: qg
+        uses: ./
+        with:
+          target-path: quantumguard
+          policy-tier: cnsa2-nss
+          python-version: "3.12"
+          fail-on-violations: "true"
+          upload-sarif: "true"
+          post-pr-comment: "true"
+
+      - name: Report action outputs
+        shell: bash
+        env:
+          QG_STATUS: ${{ steps.qg.outputs.status }}
+          QG_ASSETS: ${{ steps.qg.outputs.assets-count }}
+          QG_VIOLATIONS: ${{ steps.qg.outputs.violations-count }}
+          QG_CBOM: ${{ steps.qg.outputs.cbom-path }}
+          QG_SARIF: ${{ steps.qg.outputs.sarif-path }}
+        run: |
+          echo "status=$QG_STATUS assets=$QG_ASSETS violations=$QG_VIOLATIONS"
+          echo "cbom=$QG_CBOM sarif=$QG_SARIF"
